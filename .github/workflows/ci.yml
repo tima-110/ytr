@@ -1,0 +1,59 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade "pip>=25.1"
+      # Matches the [project.optional-dependencies] dev extra in pyproject.toml.
+      - run: pip install -e ".[dev]"
+      - run: pytest
+      - run: ruff check src tests
+      - run: ruff format --check src tests
+      - run: pyright src tests
+      - run: pip install build && python -m build --wheel
+      # Packaging smoke test: the wheel must install and run.
+      - run: pip install dist/*.whl && ytr --help
+      - run: pip install dist/*.whl && ytr --version
+      - run: pip install dist/*.whl && python -m ytr --version
+
+  network:
+    runs-on: ubuntu-latest
+    # Opt-in: exercises real YouTube endpoints, so it can fail for reasons that
+    # are not this repo's fault. Run manually from the Actions tab.
+    if: github.event_name == workflow_dispatch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade "pip>=25.1"
+      - run: pip install -e ".[dev]"
+      - run: pip install yt-dlp
+      - name: Probe reachability
+        run: ytr probe
+      - name: Fetch metadata and transcript
+        run: |
+          ytr fetch dQw4w9WgXcQ --out ctx.json --format json
+          ytr fetch dQw4w9WgXcQ --transcript --format text
+      - name: Export and rebuild round-trip
+        run: |
+          ytr export ctx.json --out-dir out
+          ytr rebuild-context out/dQw4w9WgXcQ_transcript.md --out rebuilt.json
+      - name: Batch exits non-zero when all items fail
+        run: |
+          set +e
+          printf 'aaaaaaaaaaa\nbbbbbbbbbbb\n' > ids.txt
+          ytr batch ids.txt --out-dir out --delay 0 --max-consecutive-fails 5
+          code=$?
+          if [ "$code" -eq 0 ]; then
+            echo "expected non-zero exit for an all-failing batch"
+            exit 1
+          fi
+          echo "batch exited $code as expected"

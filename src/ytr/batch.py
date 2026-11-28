@@ -3,26 +3,39 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ytr.exporter import export_transcript
-from ytr.extractor import (
+from .exporter import render_transcript_markdown
+from .extractor import (
     extract_video_id,
     fetch_video_context,
     probe_connectivity,
 )
-from ytr.models import ExitCode, IpBlockedError, NoCaptionsError, YtrError
-from ytr.playlist import fetch_playlist_entries
+from .models import ExitCode, IpBlockedError, NoCaptionsError, YtrError
+from .playlist import fetch_playlist_entries
+from .state import atomic_write_text
+
+log = logging.getLogger(__name__)
+
+# Documented in the manifest so a reader never has to infer why an all-failing
+# run can report ``breaker_tripped: false``. A no-captions video is terminal --
+# it has no captions to retry -- so it counts toward ``failed`` and the exit
+# code, but never toward the breaker.
+BREAKER_SCOPE_NOTE = (
+    "breaker_tripped counts consecutive transient failures only; "
+    "no_captions items are terminal -- they fail the run and its exit code "
+    "but never trip the breaker and never enter remaining_ids."
+)
 
 
-@dataclass
+@dataclass(slots=True)
 class BatchSummary:
     """Structured summary of a batch execution run."""
 
@@ -34,6 +47,7 @@ class BatchSummary:
     skipped: int
     degraded_metadata_only: int
     ip_blocked_aborted: bool
+    breaker_tripped: bool
     exit_code: int
     remaining_ids: list[str] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
@@ -48,26 +62,41 @@ class BatchSummary:
             "skipped": self.skipped,
             "degraded_metadata_only": self.degraded_metadata_only,
             "ip_blocked_aborted": self.ip_blocked_aborted,
+            "breaker_tripped": self.breaker_tripped,
             "exit_code": self.exit_code,
             "remaining_ids": list(self.remaining_ids),
             "items": list(self.items),
+            "notes": [BREAKER_SCOPE_NOTE],
         }
 
 
 def resolve_batch_inputs(
     source: str,
     *,
+    lines: list[str] | None = None,
     timeout: int = 120,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> list[str]:
-    """Resolve video IDs from stdin ('-'), a playlist URL, or a newline-delimited file."""
+    """Resolve video IDs from stdin lines ('-'), a playlist URL, or a newline-delimited file.
+
+    Stdin is read by the CLI layer and passed in as `lines`, so this function
+    stays free of I/O side effects on the process's standard input.
+    """
     raw_lines: list[str]
     if source == "-":
-        raw_lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+        if lines is None:
+            raise YtrError("No input provided on stdin for source '-'")
+        raw_lines = [line.strip() for line in lines if line.strip()]
     elif source.startswith(("http://", "https://")) and (
         "list=" in source or "/@" in source or "/channel/" in source or "/playlist" in source
     ):
-        entries = fetch_playlist_entries(source, timeout=timeout, extra_args=extra_args)
+        entries = fetch_playlist_entries(
+            source,
+            timeout=timeout,
+            extra_args=extra_args,
+            insecure=insecure,
+        )
         return [entry.video_id for entry in entries]
     else:
         path = Path(source).expanduser().resolve()
@@ -122,43 +151,46 @@ def run_batch(
     canary_video_id: str = "dQw4w9WgXcQ",
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
     log_fn: Callable[[str], None] | None = None,
 ) -> BatchSummary:
     """Execute a rate-aware batch fetch over a list of video IDs."""
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(UTC).isoformat()
     resolved_out = out_dir.expanduser().resolve()
     resolved_out.mkdir(parents=True, exist_ok=True)
     resolved_ctx_dir = context_dir.expanduser().resolve() if context_dir else None
     if resolved_ctx_dir:
         resolved_ctx_dir.mkdir(parents=True, exist_ok=True)
 
-    log = log_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
+    emit = log_fn or log.info
 
     active_elements = list(elements)
     ip_blocked_mode = False
     ip_blocked_aborted = False
+    breaker_tripped = False
 
     # Pre-flight probe if transcripts are requested
     if "transcript" in active_elements and video_ids:
         probe = probe_connectivity(canary_video_id=canary_video_id, languages=languages)
         if probe.status == "IP_BLOCKED":
             if fallback_metadata_only:
-                log("Pre-flight probe detected IP_BLOCKED; degrading to metadata-only mode.")
+                emit("Pre-flight probe detected IP_BLOCKED; degrading to metadata-only mode.")
                 ip_blocked_mode = True
                 active_elements = ["metadata"]
             else:
-                log("Pre-flight probe detected IP_BLOCKED; aborting transcript batch.")
+                emit("Pre-flight probe detected IP_BLOCKED; aborting transcript batch.")
                 ip_blocked_aborted = True
                 summary = BatchSummary(
                     started_at=started_at,
-                    finished_at=datetime.now(timezone.utc).isoformat(),
+                    finished_at=datetime.now(UTC).isoformat(),
                     total=len(video_ids),
                     succeeded=0,
                     failed=0,
                     skipped=0,
                     degraded_metadata_only=0,
                     ip_blocked_aborted=True,
+                    breaker_tripped=False,
                     exit_code=int(ExitCode.IP_BLOCKED),
                     remaining_ids=list(video_ids),
                 )
@@ -169,22 +201,47 @@ def run_batch(
     failed = 0
     skipped = 0
     degraded = 0
-    consecutive_fails = 0
+    consecutive_transient = 0
     remaining: list[str] = []
+
+    def trip_breaker(reason: str) -> None:
+        """Stop the batch, then label the cause with a live canary probe.
+
+        A breaker trip is always followed by a probe: the trip itself says
+        "N in a row failed", the probe says whether the cause was an IP block.
+        Only a confirmed ``IP_BLOCKED`` upgrades the exit code to 11.
+        """
+        nonlocal breaker_tripped, ip_blocked_aborted
+        breaker_tripped = True
+        probe = probe_connectivity(canary_video_id=canary_video_id, languages=languages)
+        if probe.status == "IP_BLOCKED":
+            ip_blocked_aborted = True
+            emit(
+                f"Circuit breaker tripped after {reason} consecutive transient failures; "
+                "IP_BLOCKED confirmed. Stopping batch."
+            )
+        else:
+            emit(
+                f"Circuit breaker tripped after {reason} consecutive transient failures "
+                f"({probe.status}). Stopping batch."
+            )
+
+    def should_trip() -> bool:
+        return consecutive_transient >= max_consecutive_fails
+
     item_logs: list[dict[str, Any]] = []
 
     for idx, vid in enumerate(video_ids):
         md_target = resolved_out / filename_template.format(video_id=vid)
         ctx_target = (resolved_ctx_dir or resolved_out) / f"{vid}_context.json"
 
-        already_exists = (
-            (export_md and "transcript" in active_elements and md_target.exists())
-            or (not (export_md and "transcript" in active_elements) and ctx_target.exists())
+        already_exists = (export_md and "transcript" in active_elements and md_target.exists()) or (
+            not (export_md and "transcript" in active_elements) and ctx_target.exists()
         )
         if skip_existing and already_exists:
             skipped += 1
             item_logs.append({"video_id": vid, "status": "skipped"})
-            log(f"SKIP {vid} (already exists)")
+            emit(f"SKIP {vid} (already exists)")
             continue
 
         try:
@@ -198,23 +255,19 @@ def run_batch(
                 method_delay=method_delay,
                 timeout=timeout,
                 extra_args=extra_args,
+                insecure=insecure,
             )
-            consecutive_fails = 0
-            ctx_target.write_text(
+            consecutive_transient = 0
+            atomic_write_text(
+                ctx_target,
                 json.dumps(ctx.to_dict(), indent=2, ensure_ascii=True) + "\n",
-                encoding="utf-8",
             )
             if export_md and ctx.transcript is not None:
-                export_transcript(
-                    ctx,
-                    fmt="md",
-                    out_path=md_target,
-                    extra_tags=tags,
-                )
+                atomic_write_text(md_target, render_transcript_markdown(ctx, extra_tags=tags))
             if ip_blocked_mode:
                 degraded += 1
                 item_logs.append({"video_id": vid, "status": "metadata_only"})
-                log(f"META {vid} (metadata-only fallback)")
+                emit(f"META {vid} (metadata-only fallback)")
             else:
                 succeeded += 1
                 item_logs.append(
@@ -224,11 +277,11 @@ def run_batch(
                         "transcript_source": ctx.transcript_source,
                     }
                 )
-                log(f"OK   {vid}")
+                emit(f"OK   {vid}")
         except IpBlockedError as exc:
-            log(f"BLOCKED {vid}: {exc}")
+            emit(f"BLOCKED {vid}: {exc}")
             if fallback_metadata_only and not ip_blocked_mode:
-                log("Switching remaining items to metadata-only fallback.")
+                emit("Switching remaining items to metadata-only fallback.")
                 ip_blocked_mode = True
                 active_elements = ["metadata"]
                 try:
@@ -237,10 +290,11 @@ def run_batch(
                         elements=["metadata"],
                         timeout=timeout,
                         extra_args=extra_args,
+                        insecure=insecure,
                     )
-                    ctx_target.write_text(
+                    atomic_write_text(
+                        ctx_target,
                         json.dumps(ctx.to_dict(), indent=2, ensure_ascii=True) + "\n",
-                        encoding="utf-8",
                     )
                     degraded += 1
                     item_logs.append({"video_id": vid, "status": "metadata_only"})
@@ -248,28 +302,32 @@ def run_batch(
                     failed += 1
                     remaining.append(vid)
                     item_logs.append({"video_id": vid, "status": "failed", "error": str(meta_exc)})
+                    consecutive_transient += 1
+                    if should_trip():
+                        trip_breaker(str(consecutive_transient))
+                        break
             else:
                 ip_blocked_aborted = True
                 remaining.extend(video_ids[idx:])
                 item_logs.append({"video_id": vid, "status": "ip_blocked", "error": str(exc)})
                 break
         except NoCaptionsError as exc:
+            # Terminal, not transient: retrying will not conjure captions. It
+            # fails the run and its exit code but never trips the breaker and
+            # never enters remaining_ids. See BREAKER_SCOPE_NOTE.
             failed += 1
             item_logs.append({"video_id": vid, "status": "no_captions", "error": str(exc)})
-            log(f"NO_CAPTIONS {vid}: {exc}")
+            emit(f"NO_CAPTIONS {vid}: {exc}")
         except Exception as exc:
             failed += 1
-            consecutive_fails += 1
+            consecutive_transient += 1
             remaining.append(vid)
             item_logs.append({"video_id": vid, "status": "failed", "error": str(exc)})
-            log(f"FAIL {vid}: {exc}")
-            if consecutive_fails >= max_consecutive_fails:
-                probe = probe_connectivity(canary_video_id=canary_video_id, languages=languages)
-                if probe.status == "IP_BLOCKED":
-                    ip_blocked_aborted = True
-                    remaining.extend(video_ids[idx + 1 :])
-                    log("Circuit breaker tripped: IP_BLOCKED confirmed. Stopping batch.")
-                    break
+            emit(f"FAIL {vid}: {exc}")
+            if should_trip():
+                remaining.extend(video_ids[idx + 1 :])
+                trip_breaker(str(consecutive_transient))
+                break
             if idx < len(video_ids) - 1:
                 sleep_fn(_compute_sleep(fail_delay, jitter))
             continue
@@ -277,16 +335,22 @@ def run_batch(
         if idx < len(video_ids) - 1:
             sleep_fn(_compute_sleep(delay, jitter))
 
-    exit_code = int(ExitCode.IP_BLOCKED) if ip_blocked_aborted else int(ExitCode.SUCCESS)
+    if ip_blocked_aborted:
+        exit_code = int(ExitCode.IP_BLOCKED)
+    elif failed > 0:
+        exit_code = int(ExitCode.GENERAL_ERROR)
+    else:
+        exit_code = int(ExitCode.SUCCESS)
     summary = BatchSummary(
         started_at=started_at,
-        finished_at=datetime.now(timezone.utc).isoformat(),
+        finished_at=datetime.now(UTC).isoformat(),
         total=len(video_ids),
         succeeded=succeeded,
         failed=failed,
         skipped=skipped,
         degraded_metadata_only=degraded,
         ip_blocked_aborted=ip_blocked_aborted,
+        breaker_tripped=breaker_tripped,
         exit_code=exit_code,
         remaining_ids=remaining,
         items=item_logs,
@@ -301,13 +365,9 @@ def _write_outputs(
     manifest_path: Path | None,
 ) -> None:
     if retry_file is not None and summary.remaining_ids:
-        target = retry_file.expanduser().resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("\n".join(summary.remaining_ids) + "\n", encoding="utf-8")
+        atomic_write_text(retry_file, "\n".join(summary.remaining_ids) + "\n")
     if manifest_path is not None:
-        target = manifest_path.expanduser().resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
+        atomic_write_text(
+            manifest_path,
             json.dumps(summary.to_dict(), indent=2, ensure_ascii=True) + "\n",
-            encoding="utf-8",
         )

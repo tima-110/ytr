@@ -758,6 +758,9 @@ Comments retrieval is a major trigger for HTTP 429 rate-limiting on YouTube.
 All interactions with external binaries (`yt-dlp`) strictly follow these operational constraints:
 
 * Subprocesses enforce explicit execution timeouts (default: 30s per operation).  
+  **Amended 2026-11-28:** the implemented default is `60`s, with playlist listing
+  using `max(timeout, 120)`. The original 30s proved too tight for real
+  connections; see `TODO.md` §4 for the recorded decision.  
 * Standard error streams (`stderr`) are captured to prevent output pollution.  
 * System execution relies on standard PATH resolution (`yt-dlp`); hardcoded binary locations or explicit interpreter invocations (`python3.13`) are strictly prohibited.  
 * Custom user arguments or flags (such as `--js-runtimes`) can be injected via the config file (`platformdirs.user_config_dir("ytr")/config.toml`) without requiring code modifications.

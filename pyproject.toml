@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,9 +7,15 @@ name = "ytr"
 version = "0.1.0"
 description = "Generic YouTube research CLI for composable extraction, rate-aware batching, querying, and transcript export."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
+    # No [all] extra: no published typer version declares one (verified 0.12.0
+    # through 0.29.3), so "typer[all]" fails to resolve under pip. Modern typer
+    # pulls rich, shellingham, and pydantic unconditionally.
     "typer>=0.12.0",
+    "rich>=13.0.0",
+    "pydantic>=2.0",
+    "platformdirs>=4.0",
     "yt-dlp>=2024.0.0",
     "youtube-transcript-api>=1.2.0",
     "pyyaml>=6.0",
@@ -23,22 +29,25 @@ dev = [
 ]
 
 [project.scripts]
-ytr = "ytr.cli:app"
+ytr = "ytr.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ytr"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pyright]
-pythonVersion = "3.11"
+pythonVersion = "3.12"
 typeCheckingMode = "standard"
 include = ["src", "tests"]
+venvPath = "."
+venv = ".venv"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

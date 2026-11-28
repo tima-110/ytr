@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import tempfile
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ytr.cleaner import (
+from .cleaner import (
     clean_transcript,
     normalize_api_snippets,
     parse_timedtext_xml,
     parse_vtt_file,
     render_transcript_text,
 )
-from ytr.models import (
+from .models import (
     CommentItem,
     ExitCode,
     IpBlockedError,
@@ -32,6 +33,9 @@ from ytr.models import (
     VideoMetadata,
     YtrError,
 )
+from .proc import YTDLP_WAITS, detail, is_rate_limited, run_tool, ytdlp_argv
+
+log = logging.getLogger(__name__)
 
 VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 URL_LINK_RE = re.compile(r"https?://\S+")
@@ -105,16 +109,11 @@ def _run_subprocess(
     cmd: list[str],
     *,
     cwd: Path | None = None,
-    timeout: int = 60,
+    timeout: int | None = 60,
+    waits: tuple[int, ...] = YTDLP_WAITS,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    """Run yt-dlp, retrying transient failures with waits sized to the failure."""
+    return run_tool(cmd, waits=waits, timeout=timeout, cwd=cwd)
 
 
 def _parse_metadata_dict(data: dict[str, Any], fallback_url: str) -> VideoMetadata:
@@ -133,12 +132,14 @@ def _parse_metadata_dict(data: dict[str, Any], fallback_url: str) -> VideoMetada
     )
 
 
-def _parse_comments_list(raw_comments: list[dict[str, Any]], max_comments: int) -> list[CommentItem]:
+def _parse_comments_list(
+    raw_comments: list[dict[str, Any]], max_comments: int
+) -> list[CommentItem]:
     items: list[CommentItem] = []
     for row in raw_comments[: max(0, max_comments)]:
         ts = row.get("timestamp")
         ts_str = (
-            datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+            datetime.fromtimestamp(int(ts), tz=UTC).isoformat()
             if isinstance(ts, (int, float))
             else (str(ts) if ts is not None else None)
         )
@@ -162,8 +163,10 @@ def _ytdlp_json_fetch(
     max_comments: int = 20,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> dict[str, Any]:
-    cmd = ["yt-dlp", "--no-check-certificates", "--dump-single-json", "--skip-download"]
+    cmd = ytdlp_argv(insecure=insecure)
+    cmd.extend(["--dump-single-json", "--skip-download"])
     if include_comments:
         cmd.extend(
             [
@@ -178,8 +181,8 @@ def _ytdlp_json_fetch(
 
     proc = _run_subprocess(cmd, timeout=timeout)
     if proc.returncode != 0:
-        err = proc.stderr.strip() or "yt-dlp invocation failed"
-        if "429" in err or "Too Many Requests" in err:
+        err = detail(proc)
+        if is_rate_limited(err):
             raise RateLimitError(f"yt-dlp rate-limited: {err}")
         raise YtrError(f"yt-dlp failed: {err}")
     return json.loads(proc.stdout)
@@ -190,10 +193,17 @@ def fetch_metadata(
     *,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> VideoMetadata:
     """Fetch video metadata via a single yt-dlp call without comments."""
     url = canonical_watch_url(video_id)
-    data = _ytdlp_json_fetch(url, include_comments=False, timeout=timeout, extra_args=extra_args)
+    data = _ytdlp_json_fetch(
+        url,
+        include_comments=False,
+        timeout=timeout,
+        extra_args=extra_args,
+        insecure=insecure,
+    )
     return _parse_metadata_dict(data, url)
 
 
@@ -203,6 +213,7 @@ def fetch_comments(
     max_comments: int = 20,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> list[CommentItem]:
     """Fetch top/pinned video comments via yt-dlp."""
     url = canonical_watch_url(video_id)
@@ -212,6 +223,7 @@ def fetch_comments(
         max_comments=max_comments,
         timeout=timeout,
         extra_args=extra_args,
+        insecure=insecure,
     )
     return _parse_comments_list(data.get("comments") or [], max_comments)
 
@@ -222,6 +234,7 @@ def fetch_metadata_and_comments(
     max_comments: int = 20,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> tuple[VideoMetadata, list[CommentItem]]:
     """Fetch both metadata and comments in a single yt-dlp invocation."""
     url = canonical_watch_url(video_id)
@@ -231,6 +244,7 @@ def fetch_metadata_and_comments(
         max_comments=max_comments,
         timeout=timeout,
         extra_args=extra_args,
+        insecure=insecure,
     )
     return (
         _parse_metadata_dict(data, url),
@@ -245,7 +259,7 @@ def _fetch_page_html(url: str, timeout: int = 20) -> str:
 
 
 def has_caption_tracks_in_page(video_id: str, timeout: int = 20) -> bool | None:
-    """Inspect YouTube page HTML for captionTracks to distinguish IP blocks from missing captions."""
+    """Inspect page HTML for captionTracks to tell an IP block from missing captions."""
     try:
         page_html = _fetch_page_html(canonical_watch_url(video_id), timeout=timeout)
     except Exception:
@@ -276,33 +290,35 @@ def _transcript_via_ytdlp(
     *,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> list[TranscriptSegment]:
     url = canonical_watch_url(video_id)
     sub_langs = ",".join(languages) if languages else "en.*,en"
     with tempfile.TemporaryDirectory(prefix="ytr-") as td:
         tmp = Path(td)
-        cmd = [
-            "yt-dlp",
-            "--no-check-certificates",
-            "--skip-download",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-langs",
-            sub_langs,
-            "--sub-format",
-            "vtt",
-            "-o",
-            f"{video_id}.%(ext)s",
-        ]
+        cmd = ytdlp_argv(insecure=insecure)
+        cmd.extend(
+            [
+                "--skip-download",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                sub_langs,
+                "--sub-format",
+                "vtt",
+                "-o",
+                f"{video_id}.%(ext)s",
+            ]
+        )
         if extra_args:
             cmd.extend(extra_args)
         cmd.append(url)
         proc = _run_subprocess(cmd, cwd=tmp, timeout=timeout)
         if proc.returncode != 0:
-            err = proc.stderr.strip() or "yt-dlp subtitle fetch failed"
-            if "429" in err or "Too Many Requests" in err:
+            err = detail(proc)
+            if is_rate_limited(err):
                 raise RateLimitError(err)
-            raise YtrError(err)
+            raise YtrError(f"yt-dlp subtitle fetch failed: {err}")
         candidates = sorted(tmp.glob(f"{video_id}*.vtt"))
         if not candidates:
             raise YtrError("yt-dlp did not produce VTT subtitle files")
@@ -357,6 +373,7 @@ def fetch_transcript(
     method_delay: float = 0.0,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> tuple[list[TranscriptSegment], str]:
     """Fetch transcript using the configured cascade, short-circuiting on IpBlocked."""
     langs = languages or ["en", "en-US", "en-GB"]
@@ -372,7 +389,11 @@ def fetch_transcript(
                 source = "youtube-transcript-api"
             elif method == "ytdlp":
                 segments = _transcript_via_ytdlp(
-                    video_id, langs, timeout=timeout, extra_args=extra_args
+                    video_id,
+                    langs,
+                    timeout=timeout,
+                    extra_args=extra_args,
+                    insecure=insecure,
                 )
                 source = "yt-dlp"
             elif method == "page":
@@ -420,7 +441,7 @@ def probe_connectivity(
     languages: list[str] | None = None,
 ) -> ProbeResult:
     """Run a pre-flight canary probe and optional target captionTracks check."""
-    checked_at = datetime.now(timezone.utc).isoformat()
+    checked_at = datetime.now(UTC).isoformat()
     langs = languages or ["en"]
     target_id = extract_video_id(target_url_or_id) if target_url_or_id else None
     has_tracks = has_caption_tracks_in_page(target_id) if target_id else None
@@ -497,6 +518,7 @@ def fetch_video_context(
     method_delay: float = 0.0,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> VideoContext:
     """Orchestrate composable element fetching for a single video."""
     video_id = extract_video_id(url_or_id)
@@ -513,18 +535,28 @@ def fetch_video_context(
 
     if want_metadata and want_comments:
         metadata_obj, comments_list = fetch_metadata_and_comments(
-            video_id, max_comments=max_comments, timeout=timeout, extra_args=extra_args
+            video_id,
+            max_comments=max_comments,
+            timeout=timeout,
+            extra_args=extra_args,
+            insecure=insecure,
         )
     elif want_metadata:
         try:
-            metadata_obj = fetch_metadata(video_id, timeout=timeout, extra_args=extra_args)
+            metadata_obj = fetch_metadata(
+                video_id, timeout=timeout, extra_args=extra_args, insecure=insecure
+            )
         except Exception as exc:
             if not want_transcript:
                 raise
             warnings.append(f"metadata fetch warning: {exc}")
     elif want_comments:
         comments_list = fetch_comments(
-            video_id, max_comments=max_comments, timeout=timeout, extra_args=extra_args
+            video_id,
+            max_comments=max_comments,
+            timeout=timeout,
+            extra_args=extra_args,
+            insecure=insecure,
         )
 
     if want_transcript:
@@ -536,12 +568,13 @@ def fetch_video_context(
             method_delay=method_delay,
             timeout=timeout,
             extra_args=extra_args,
+            insecure=insecure,
         )
 
     return VideoContext(
         video_id=video_id,
         url=url,
-        generated_at=datetime.now(timezone.utc).isoformat(),
+        generated_at=datetime.now(UTC).isoformat(),
         fetched_elements=list(elements),
         warnings=warnings,
         metadata=metadata_obj,

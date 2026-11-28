@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any
+from typing import Any, Literal
+
+log = logging.getLogger(__name__)
+
+ProbeStatus = Literal["OK", "RATE_LIMITED", "IP_BLOCKED", "NO_CAPTIONS"]
 
 
 class ExitCode(IntEnum):
-    """Standardized CLI exit codes for automation and cron gating."""
+    """Standardized CLI exit codes for automation and cron gating.
+
+    Codes 0, 1, 2, and 130 are reserved by the CLI standards; 2 is emitted by
+    Typer/Click for usage errors, so domain codes live in the 10-19 range.
+    """
 
     SUCCESS = 0
     GENERAL_ERROR = 1
-    RATE_LIMITED = 2
-    IP_BLOCKED = 3
-    NO_CAPTIONS = 4
+    RATE_LIMITED = 10
+    IP_BLOCKED = 11
+    NO_CAPTIONS = 12
 
 
 class YtrError(Exception):
@@ -46,7 +55,7 @@ class NoCaptionsError(YtrError):
         super().__init__(message, exit_code=ExitCode.NO_CAPTIONS)
 
 
-@dataclass
+@dataclass(slots=True)
 class VideoMetadata:
     """Normalized YouTube video metadata."""
 
@@ -78,9 +87,7 @@ class VideoMetadata:
             channel=str(data.get("channel") or "Unknown"),
             upload_date=str(data["upload_date"]) if data.get("upload_date") is not None else None,
             duration_seconds=(
-                int(data["duration_seconds"])
-                if data.get("duration_seconds") is not None
-                else None
+                int(data["duration_seconds"]) if data.get("duration_seconds") is not None else None
             ),
             description=str(data.get("description") or ""),
             description_links=[str(x) for x in (data.get("description_links") or [])],
@@ -89,7 +96,7 @@ class VideoMetadata:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class TranscriptSegment:
     """Single timestamped transcript segment."""
 
@@ -116,7 +123,7 @@ class TranscriptSegment:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class CommentItem:
     """Normalized YouTube comment."""
 
@@ -149,7 +156,7 @@ class CommentItem:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class VideoContext:
     """Primary data exchange payload for fetched YouTube video elements."""
 
@@ -211,9 +218,13 @@ class VideoContext:
             generated_at=str(data.get("generated_at") or ""),
             fetched_elements=[str(x) for x in fetched],
             warnings=[str(x) for x in (data.get("warnings") or [])],
-            metadata=VideoMetadata.from_dict(metadata_raw) if isinstance(metadata_raw, dict) else None,
+            metadata=VideoMetadata.from_dict(metadata_raw)
+            if isinstance(metadata_raw, dict)
+            else None,
             transcript_source=(
-                str(data["transcript_source"]) if data.get("transcript_source") is not None else None
+                str(data["transcript_source"])
+                if data.get("transcript_source") is not None
+                else None
             ),
             transcript_cleaned=(
                 bool(data["transcript_cleaned"])
@@ -236,11 +247,11 @@ class VideoContext:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class ProbeResult:
     """Result of a pre-flight IP-block / caption availability diagnostic."""
 
-    status: str  # "OK" | "RATE_LIMITED" | "IP_BLOCKED" | "NO_CAPTIONS"
+    status: ProbeStatus
     exit_code: int
     canary_video_id: str
     canary_ok: bool
@@ -262,7 +273,7 @@ class ProbeResult:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class PlaylistEntry:
     """Single item discovered from a YouTube playlist or channel."""
 

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ytr.cleaner import parse_vtt_timestamp, render_transcript_text
-from ytr.extractor import canonical_watch_url, fetch_metadata
-from ytr.models import TranscriptSegment, VideoContext, VideoMetadata, YtrError
+from .cleaner import parse_vtt_timestamp, render_transcript_text
+from .extractor import canonical_watch_url, fetch_metadata
+from .models import TranscriptSegment, VideoContext, VideoMetadata, YtrError
+from .state import atomic_write_text
+
+log = logging.getLogger(__name__)
 
 TRANSCRIPT_LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+(.*)$")
 
@@ -31,7 +35,7 @@ def render_transcript_markdown(
         "title": meta.title if meta else "Unknown",
         "upload_date": meta.upload_date if meta else None,
         "duration_seconds": meta.duration_seconds if meta else None,
-        "processed_date": datetime.now(timezone.utc).isoformat(),
+        "processed_date": datetime.now(UTC).isoformat(),
         "transcript_source": ctx.transcript_source,
         "youtube_tags": list(meta.tags) if meta else [],
         "tags": list(extra_tags or []),
@@ -88,8 +92,7 @@ def export_transcript(
         target = out_dir.expanduser().resolve() / ext_name
 
     if target is not None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(rendered, encoding="utf-8")
+        atomic_write_text(target, rendered)
 
     return rendered, target
 
@@ -129,6 +132,7 @@ def rebuild_context_from_markdown(
     enrich_metadata: bool = False,
     timeout: int = 60,
     extra_args: list[str] | None = None,
+    insecure: bool = False,
 ) -> VideoContext:
     """Reconstruct a VideoContext JSON payload from a saved transcript Markdown file."""
     path = transcript_md_path.expanduser().resolve()
@@ -149,7 +153,9 @@ def rebuild_context_from_markdown(
     yt_tags = [str(t) for t in yt_tags_raw] if isinstance(yt_tags_raw, list) else []
 
     if enrich_metadata:
-        metadata = fetch_metadata(video_id, timeout=timeout, extra_args=extra_args)
+        metadata = fetch_metadata(
+            video_id, timeout=timeout, extra_args=extra_args, insecure=insecure
+        )
     else:
         metadata = VideoMetadata(
             title=str(frontmatter.get("title") or "Unknown"),
@@ -171,7 +177,7 @@ def rebuild_context_from_markdown(
     return VideoContext(
         video_id=video_id,
         url=url,
-        generated_at=datetime.now(timezone.utc).isoformat(),
+        generated_at=datetime.now(UTC).isoformat(),
         fetched_elements=["metadata", "transcript"],
         metadata=metadata,
         transcript_source=(

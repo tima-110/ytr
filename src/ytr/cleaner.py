@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from ytr.models import TranscriptSegment
+from .models import TranscriptSegment
+
+log = logging.getLogger(__name__)
 
 TIMESTAMP_RE = re.compile(r"(?:(\d+):)?(\d{2}):(\d{2})(?:\.(\d{3}))?")
 TAG_RE = re.compile(r"<[^>]+>")

@@ -2,25 +2,35 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG_PATH = Path("~/.config/ytr/config.toml")
+import platformdirs
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+log = logging.getLogger(__name__)
+
+APP_NAME = "ytr"
+DEFAULT_CONFIG_PATH = Path(platformdirs.user_config_dir(APP_NAME)) / "config.toml"
+DEFAULT_OUT_DIR = Path(platformdirs.user_data_dir(APP_NAME)) / "transcripts"
 
 
-@dataclass
-class YtrConfig:
-    """Resolved runtime configuration for ytr commands."""
+def _split_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
 
-    lang: list[str] = field(default_factory=lambda: ["en", "en-US", "en-GB"])
-    methods: list[str] = field(default_factory=lambda: ["api", "ytdlp", "page"])
+
+class YtrConfig(BaseModel):
+    """Validated runtime configuration for ytr commands."""
+
+    lang: list[str] = Field(default_factory=lambda: ["en", "en-US", "en-GB"])
+    methods: list[str] = Field(default_factory=lambda: ["api", "ytdlp", "page"])
     max_comments: int = 20
-    out_dir: str = "./transcripts"
+    out_dir: str | None = None
     context_dir: str | None = None
-    tags: list[str] = field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     filename_template: str = "{video_id}_transcript.md"
     delay: float = 10.0
     jitter: float = 3.0
@@ -29,75 +39,83 @@ class YtrConfig:
     max_consecutive_fails: int = 5
     canary_video_id: str = "dQw4w9WgXcQ"
     ytdlp_timeout: int = 60
-    ytdlp_extra_args: list[str] = field(default_factory=list)
+    ytdlp_extra_args: list[str] = Field(default_factory=list)
+    ytdlp_insecure: bool = False
+    data_dir: Path | None = None
+    log_dir: Path | None = None
+
+    @field_validator("lang", "methods", "tags", "ytdlp_extra_args", mode="before")
+    @classmethod
+    def _coerce_list(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return _split_csv(value)
+        return value
+
+    @field_validator("out_dir", "context_dir", mode="before")
+    @classmethod
+    def _expand_str_path(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return str(Path(value).expanduser())
+
+    @field_validator("data_dir", "log_dir", mode="before")
+    @classmethod
+    def _expand_path(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return Path(value).expanduser()
+
+    def model_post_init(self, __context: object) -> None:
+        if self.out_dir is None:
+            self.out_dir = str(DEFAULT_OUT_DIR)
+        if self.data_dir is None:
+            self.data_dir = Path(platformdirs.user_data_dir(APP_NAME))
+        if self.log_dir is None:
+            self.log_dir = Path(platformdirs.user_log_dir(APP_NAME))
 
 
-def _split_csv(value: str) -> list[str]:
-    return [item.strip() for item in value.split(",") if item.strip()]
-
-
-def _apply_mapping(cfg: YtrConfig, data: dict[str, Any]) -> None:
-    if "lang" in data:
-        val = data["lang"]
-        cfg.lang = _split_csv(val) if isinstance(val, str) else [str(x) for x in val]
-    if "methods" in data:
-        val = data["methods"]
-        cfg.methods = _split_csv(val) if isinstance(val, str) else [str(x) for x in val]
-    if "max_comments" in data:
-        cfg.max_comments = int(data["max_comments"])
-    if "out_dir" in data:
-        cfg.out_dir = str(data["out_dir"])
-    if "context_dir" in data:
-        cfg.context_dir = str(data["context_dir"]) if data["context_dir"] else None
-    if "tags" in data:
-        val = data["tags"]
-        cfg.tags = _split_csv(val) if isinstance(val, str) else [str(x) for x in val]
-    if "filename_template" in data:
-        cfg.filename_template = str(data["filename_template"])
-    if "delay" in data:
-        cfg.delay = float(data["delay"])
-    if "jitter" in data:
-        cfg.jitter = float(data["jitter"])
-    if "fail_delay" in data:
-        cfg.fail_delay = float(data["fail_delay"])
-    if "method_delay" in data:
-        cfg.method_delay = float(data["method_delay"])
-    if "max_consecutive_fails" in data:
-        cfg.max_consecutive_fails = int(data["max_consecutive_fails"])
-    if "canary_video_id" in data:
-        cfg.canary_video_id = str(data["canary_video_id"])
-    if "ytdlp_timeout" in data:
-        cfg.ytdlp_timeout = int(data["ytdlp_timeout"])
-    if "ytdlp_extra_args" in data:
-        val = data["ytdlp_extra_args"]
-        cfg.ytdlp_extra_args = [str(x) for x in val] if isinstance(val, list) else _split_csv(str(val))
+def resolve_config_path(
+    override: Path | str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Resolve the config path: --config > YTR_CONFIG > platformdirs default."""
+    if override is not None:
+        return Path(override).expanduser()
+    environ = env if env is not None else dict(os.environ)
+    env_path = environ.get("YTR_CONFIG")
+    if env_path:
+        return Path(env_path).expanduser()
+    return DEFAULT_CONFIG_PATH
 
 
 def load_config(
     profile: str | None = None,
-    config_path: Path | None = None,
+    config_path: Path | str | None = None,
     env: dict[str, str] | None = None,
 ) -> YtrConfig:
     """Load configuration from config.toml (defaults + optional profile) and YTR_* env vars."""
-    cfg = YtrConfig()
     environ = env if env is not None else dict(os.environ)
+    data: dict[str, Any] = {}
 
-    resolved_path = (
-        config_path
-        or (Path(environ["YTR_CONFIG"]) if environ.get("YTR_CONFIG") else DEFAULT_CONFIG_PATH)
-    ).expanduser()
-
+    resolved_path = resolve_config_path(config_path, environ)
     if resolved_path.is_file():
-        raw = tomllib.loads(resolved_path.read_text(encoding="utf-8"))
+        try:
+            raw = tomllib.loads(resolved_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Invalid TOML in {resolved_path}: {exc}") from exc
         defaults = raw.get("defaults")
         if isinstance(defaults, dict):
-            _apply_mapping(cfg, defaults)
+            data.update(defaults)
         if profile:
             profiles = raw.get("profiles")
-            if isinstance(profiles, dict) and isinstance(profiles.get(profile), dict):
-                _apply_mapping(cfg, profiles[profile])
+            profile_data = profiles.get(profile) if isinstance(profiles, dict) else None
+            if isinstance(profile_data, dict):
+                data.update(profile_data)
+            else:
+                log.warning("Unknown profile '%s' in %s; using [defaults]", profile, resolved_path)
+    elif config_path is not None:
+        log.warning("Config file not found: %s (using built-in defaults)", resolved_path)
 
-    env_overrides: dict[str, Any] = {}
     env_map = {
         "YTR_LANG": "lang",
         "YTR_METHODS": "methods",
@@ -113,11 +131,16 @@ def load_config(
         "YTR_MAX_CONSECUTIVE_FAILS": "max_consecutive_fails",
         "YTR_CANARY_VIDEO_ID": "canary_video_id",
         "YTR_YTDLP_TIMEOUT": "ytdlp_timeout",
+        "YTR_YTDLP_EXTRA_ARGS": "ytdlp_extra_args",
+        "YTR_YTDLP_INSECURE": "ytdlp_insecure",
     }
     for env_key, cfg_key in env_map.items():
         if environ.get(env_key):
-            env_overrides[cfg_key] = environ[env_key]
-    if env_overrides:
-        _apply_mapping(cfg, env_overrides)
+            data[cfg_key] = environ[env_key]
 
-    return cfg
+    try:
+        return YtrConfig(**data)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        field = ".".join(str(part) for part in first.get("loc", ())) or "config"
+        raise ValueError(f"Invalid config value for '{field}': {first['msg']}") from exc

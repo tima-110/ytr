@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
+from rich.console import Console
 
-from ytr import __version__
-from ytr.batch import resolve_batch_inputs, run_batch
-from ytr.config import load_config
-from ytr.exporter import (
+from . import __version__
+from .batch import resolve_batch_inputs, run_batch
+from .config import DEFAULT_CONFIG_PATH, load_config
+from .exporter import (
     export_transcript,
     rebuild_context_from_markdown,
     render_transcript_markdown,
     render_transcript_plain,
 )
-from ytr.extractor import fetch_video_context, probe_connectivity, resolve_elements
-from ytr.models import ExitCode, VideoContext, YtrError
-from ytr.playlist import fetch_playlist_entries
-from ytr.query import format_query_text, query_transcripts
+from .extractor import fetch_video_context, probe_connectivity, resolve_elements
+from .models import ExitCode, VideoContext, YtrError
+from .playlist import fetch_playlist_entries
+from .query import format_query_text, query_transcripts
 
 app = typer.Typer(
     name="ytr",
@@ -29,6 +31,86 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+console = Console()
+err_console = Console(stderr=True)
+log = logging.getLogger(__name__)
+
+_DEFAULT_CONFIG_TOML = """# ytr configuration.
+# See docs/config-guide.md for every key and its default.
+
+[defaults]
+# Transcript language priority (comma-separated string or TOML array)
+lang = ["en", "en-US", "en-GB"]
+# Transcript extraction cascade order
+methods = ["api", "ytdlp", "page"]
+max_comments = 20
+# Directory for exported transcripts. Unset resolves to the platform data dir:
+#   Linux  ~/.local/share/ytr/transcripts
+#   macOS  ~/Library/Application Support/ytr/transcripts
+# out_dir = "./transcripts"
+# Directory for context JSON payloads (defaults to out_dir)
+# context_dir = "./contexts"
+tags = []
+filename_template = "{video_id}_transcript.md"
+delay = 10.0
+jitter = 3.0
+fail_delay = 15.0
+method_delay = 5.0
+max_consecutive_fails = 5
+canary_video_id = "dQw4w9WgXcQ"
+ytdlp_timeout = 60
+ytdlp_extra_args = []
+# Set true only on a machine whose CA bundle cannot verify YouTube's certificate.
+# Leaving it false keeps TLS verification enabled for every yt-dlp call.
+ytdlp_insecure = false
+
+# A profile overrides [defaults] for the same keys. Select one with --profile NAME.
+# [profiles.argos]
+# out_dir = "~/research/youtube"
+# tags = ["research/youtube", "raw-transcript"]
+# ytdlp_timeout = 120
+
+# Environment overrides (see README "Environment variables"). A few useful ones:
+#   YTR_CONFIG=~/configs/ytr-dev.toml   alternative config file location
+#   YTR_OUT_DIR=./scratch               output directory for this environment
+#   YTR_YTDLP_EXTRA_ARGS=--js-runtimes,node   extra flags passed to yt-dlp
+"""
+
+_ENV_VARS_DOC = """\
+Environment variables (CLI flags > env vars > config file > defaults):
+  YTR_CONFIG             alternative config file path
+  YTR_LANG               transcript language priority
+  YTR_METHODS            transcript extraction cascade
+  YTR_MAX_COMMENTS       max comments to retrieve
+  YTR_OUT_DIR            output directory for transcripts
+  YTR_CONTEXT_DIR        directory for context JSON payloads
+  YTR_TAGS               comma-separated frontmatter tags
+  YTR_FILENAME_TEMPLATE  output filename template
+  YTR_DELAY              seconds between videos
+  YTR_JITTER             random +/- jitter seconds
+  YTR_FAIL_DELAY         cooldown after a failure
+  YTR_METHOD_DELAY       seconds between fallback methods
+  YTR_MAX_CONSECUTIVE_FAILS  circuit breaker threshold
+  YTR_CANARY_VIDEO_ID    canary video ID for the pre-flight probe
+  YTR_YTDLP_TIMEOUT      yt-dlp subprocess timeout in seconds
+  YTR_YTDLP_EXTRA_ARGS   comma-separated extra yt-dlp flags
+  YTR_YTDLP_INSECURE     set true to skip TLS verification (not recommended)
+
+Required: yt-dlp on PATH. No API keys or credentials are needed by default."""
+
+
+def setup_logging(verbose: bool = False, debug: bool = False) -> None:
+    """Configure stderr logging for the CLI."""
+    level = logging.DEBUG if (verbose or debug) else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s  %(levelname)-7s  %(message)s",
+        stream=sys.stderr,
+    )
+    if not debug:
+        for name in ("yt_dlp", "urllib3", "httpx"):
+            logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -43,16 +125,15 @@ def _emit_output(text: str, out: Path | None) -> None:
         target = out.expanduser().resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
-        typer.echo(str(target))
+        console.print(f"[green]Wrote:[/green] {target}")
     else:
         typer.echo(text, nl=not text.endswith("\n"))
 
 
 def _handle_error(exc: Exception) -> None:
+    err_console.print(f"[red]Error:[/red] {exc}")
     if isinstance(exc, YtrError):
-        typer.echo(f"ERROR: {exc}", err=True)
         raise typer.Exit(code=int(exc.exit_code))
-    typer.echo(f"ERROR: {exc}", err=True)
     raise typer.Exit(code=int(ExitCode.GENERAL_ERROR))
 
 
@@ -62,19 +143,49 @@ def main_callback(
         bool,
         typer.Option("--version", "-V", help="Show ytr version and exit.", is_eager=True),
     ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Verbose output.")] = False,
+    debug: Annotated[bool, typer.Option("--debug", help="Debug-level logging.")] = False,
 ) -> None:
     """Generic YouTube research CLI."""
+    setup_logging(verbose=verbose, debug=debug)
     if version:
-        typer.echo(f"ytr {__version__}")
+        console.print(__version__)
         raise typer.Exit(code=0)
+
+
+@app.command("init")
+def init_cmd(
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config", "-c", help="Config file to create (default: platform config dir)."
+        ),
+    ] = None,
+) -> None:
+    """Create a default config file and platform data/log directories."""
+    target = config.expanduser() if config is not None else DEFAULT_CONFIG_PATH
+    if target.exists():
+        console.print(f"[yellow]Config already exists:[/yellow] {target}")
+        raise typer.Exit(code=0)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_DEFAULT_CONFIG_TOML, encoding="utf-8")
+
+    import platformdirs
+
+    for directory in (
+        platformdirs.user_data_dir("ytr"),
+        platformdirs.user_log_dir("ytr"),
+        platformdirs.user_config_dir("ytr"),
+    ):
+        Path(directory).mkdir(parents=True, exist_ok=True)
+    console.print(f"[green]Created:[/green] {target}")
+    console.print(_ENV_VARS_DOC)
 
 
 @app.command("fetch")
 def fetch_cmd(
     url_or_id: Annotated[str, typer.Argument(help="YouTube video URL or 11-character video ID.")],
-    metadata: Annotated[
-        bool, typer.Option("--metadata", help="Fetch video metadata.")
-    ] = False,
+    metadata: Annotated[bool, typer.Option("--metadata", help="Fetch video metadata.")] = False,
     transcript: Annotated[
         bool, typer.Option("--transcript", help="Fetch video transcript.")
     ] = False,
@@ -88,7 +199,8 @@ def fetch_cmd(
         int | None, typer.Option("--max-comments", help="Max comments to retrieve.")
     ] = None,
     lang: Annotated[
-        str | None, typer.Option("--lang", help="Comma-separated language priority (e.g. en,en-US).")
+        str | None,
+        typer.Option("--lang", help="Comma-separated language priority (e.g. en,en-US)."),
     ] = None,
     methods: Annotated[
         str | None,
@@ -98,7 +210,8 @@ def fetch_cmd(
         bool, typer.Option("--raw", help="Skip transcript deduplication and overlap cleaning.")
     ] = False,
     fmt: Annotated[
-        str, typer.Option("--format", help="Output format: json, text, or md.")
+        Literal["json", "text", "md"],
+        typer.Option("--format", help="Output format: json, text, or md."),
     ] = "json",
     out: Annotated[
         Path | None, typer.Option("--out", help="Write output to file (default: stdout).")
@@ -106,10 +219,14 @@ def fetch_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Fetch selected elements for a single YouTube video."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         elements = resolve_elements(
             metadata=metadata,
             transcript=transcript,
@@ -125,6 +242,7 @@ def fetch_cmd(
             raw=raw,
             timeout=cfg.ytdlp_timeout,
             extra_args=cfg.ytdlp_extra_args,
+            insecure=cfg.ytdlp_insecure,
         )
         if fmt == "json":
             rendered = json.dumps(ctx.to_dict(), indent=2, ensure_ascii=True)
@@ -143,7 +261,8 @@ def fetch_cmd(
 def playlist_cmd(
     url: Annotated[str, typer.Argument(help="YouTube playlist or channel URL.")],
     fmt: Annotated[
-        str, typer.Option("--format", help="Output format: ids, json, or jsonl.")
+        Literal["ids", "json", "jsonl"],
+        typer.Option("--format", help="Output format: ids, json, or jsonl."),
     ] = "ids",
     limit: Annotated[
         int | None, typer.Option("--limit", help="Maximum number of entries to return.")
@@ -154,15 +273,20 @@ def playlist_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Extract video IDs and basic metadata from a playlist or channel."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         entries = fetch_playlist_entries(
             url,
             limit=limit,
             timeout=max(cfg.ytdlp_timeout, 120),
             extra_args=cfg.ytdlp_extra_args,
+            insecure=cfg.ytdlp_insecure,
         )
         if fmt == "ids":
             rendered = "\n".join(e.video_id for e in entries)
@@ -212,7 +336,9 @@ def batch_cmd(
         bool, typer.Option("--export-md/--no-export-md", help="Export Markdown transcripts.")
     ] = True,
     delay: Annotated[float | None, typer.Option("--delay", help="Seconds between videos.")] = None,
-    jitter: Annotated[float | None, typer.Option("--jitter", help="Random +/- jitter seconds.")] = None,
+    jitter: Annotated[
+        float | None, typer.Option("--jitter", help="Random +/- jitter seconds.")
+    ] = None,
     fail_delay: Annotated[
         float | None, typer.Option("--fail-delay", help="Cooldown seconds after a failure.")
     ] = None,
@@ -220,7 +346,11 @@ def batch_cmd(
         float | None, typer.Option("--method-delay", help="Seconds between fallback methods.")
     ] = None,
     max_consecutive_fails: Annotated[
-        int | None, typer.Option("--max-consecutive-fails", help="Circuit breaker threshold.")
+        int | None,
+        typer.Option(
+            "--max-consecutive-fails",
+            help="Circuit breaker threshold: consecutive transient failures before stopping.",
+        ),
     ] = None,
     skip_existing: Annotated[
         bool, typer.Option("--skip-existing/--no-skip-existing", help="Skip already-fetched IDs.")
@@ -244,25 +374,36 @@ def batch_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Run a rate-aware batch fetch over multiple videos."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         elements = resolve_elements(
             metadata=metadata,
             transcript=transcript,
             comments=comments,
             all_elements=all_elements,
         )
+        stdin_lines = None
+        if source == "-":
+            stdin_lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+            if not stdin_lines:
+                raise YtrError("No video IDs or URLs provided on stdin")
         ids = resolve_batch_inputs(
             source,
+            lines=stdin_lines,
             timeout=max(cfg.ytdlp_timeout, 120),
             extra_args=cfg.ytdlp_extra_args,
+            insecure=cfg.ytdlp_insecure,
         )
         summary = run_batch(
             ids,
             elements=elements,
-            out_dir=out_dir or Path(cfg.out_dir),
+            out_dir=out_dir or Path(cfg.out_dir or "."),
             context_dir=context_dir or (Path(cfg.context_dir) if cfg.context_dir else None),
             export_md=export_md,
             filename_template=cfg.filename_template,
@@ -287,6 +428,7 @@ def batch_cmd(
             canary_video_id=cfg.canary_video_id,
             timeout=cfg.ytdlp_timeout,
             extra_args=cfg.ytdlp_extra_args,
+            insecure=cfg.ytdlp_insecure,
         )
         typer.echo(json.dumps(summary.to_dict(), indent=2, ensure_ascii=True))
         if summary.exit_code != 0:
@@ -312,10 +454,14 @@ def probe_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Check YouTube transcript API reachability and disambiguate IP blocks vs. missing captions."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         result = probe_connectivity(
             target_url_or_id=url_or_id,
             canary_video_id=canary_id or cfg.canary_video_id,
@@ -324,7 +470,7 @@ def probe_cmd(
         if as_json:
             typer.echo(json.dumps(result.to_dict(), indent=2, ensure_ascii=True))
         else:
-            typer.echo(f"{result.status}: {result.detail}")
+            console.print(f"{result.status}: {result.detail}")
         if result.exit_code != 0:
             raise typer.Exit(code=result.exit_code)
     except typer.Exit:
@@ -344,13 +490,24 @@ def query_cmd(
     window: Annotated[
         int, typer.Option("--window", help="Adjacent segments before/after each match.")
     ] = 0,
-    fmt: Annotated[str, typer.Option("--format", help="Output format: json or text.")] = "json",
+    fmt: Annotated[
+        Literal["json", "text"],
+        typer.Option("--format", help="Output format: json or text."),
+    ] = "json",
     out: Annotated[
         Path | None, typer.Option("--out", help="Write output to file (default: stdout).")
+    ] = None,
+    profile: Annotated[
+        str | None, typer.Option("--profile", help="Config profile name from config.toml.")
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
     ] = None,
 ) -> None:
     """Search transcript evidence with [HH:MM:SS] timestamps."""
     try:
+        load_config(profile=profile, config_path=config)
         result = query_transcripts(path, query, top_k=top_k, window=window)
         if fmt == "json":
             rendered = json.dumps(result, indent=2, ensure_ascii=True)
@@ -366,13 +523,14 @@ def query_cmd(
 @app.command("export")
 def export_cmd(
     context_json: Annotated[Path, typer.Argument(help="Path to a VideoContext JSON file.")],
-    fmt: Annotated[str, typer.Option("--format", help="Export format: md or txt.")] = "md",
+    fmt: Annotated[
+        Literal["md", "txt"],
+        typer.Option("--format", help="Export format: md or txt."),
+    ] = "md",
     out_dir: Annotated[
         Path | None, typer.Option("--out-dir", help="Output directory for exported file.")
     ] = None,
-    out: Annotated[
-        Path | None, typer.Option("--out", help="Explicit output file path.")
-    ] = None,
+    out: Annotated[Path | None, typer.Option("--out", help="Explicit output file path.")] = None,
     tags: Annotated[
         str | None, typer.Option("--tags", help="Comma-separated frontmatter tags.")
     ] = None,
@@ -382,10 +540,14 @@ def export_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Export a VideoContext JSON payload to Markdown (safe YAML frontmatter) or plain text."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         src = context_json.expanduser().resolve()
         if not src.is_file():
             raise YtrError(f"Context JSON file not found: {src}")
@@ -412,7 +574,8 @@ def rebuild_context_cmd(
         Path, typer.Argument(help="Path to a saved transcript Markdown file.")
     ],
     out: Annotated[
-        Path | None, typer.Option("--out", help="Write reconstructed JSON to file (default: stdout).")
+        Path | None,
+        typer.Option("--out", help="Write reconstructed JSON to file (default: stdout)."),
     ] = None,
     fetch_metadata_flag: Annotated[
         bool,
@@ -421,22 +584,22 @@ def rebuild_context_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Config file path (default: platform config dir)."),
+    ] = None,
 ) -> None:
     """Reconstruct a VideoContext JSON file from a saved transcript Markdown file."""
     try:
-        cfg = load_config(profile=profile)
+        cfg = load_config(profile=profile, config_path=config)
         ctx = rebuild_context_from_markdown(
             transcript_md,
             enrich_metadata=fetch_metadata_flag,
             timeout=cfg.ytdlp_timeout,
             extra_args=cfg.ytdlp_extra_args,
+            insecure=cfg.ytdlp_insecure,
         )
         rendered = json.dumps(ctx.to_dict(), indent=2, ensure_ascii=True)
         _emit_output(rendered, out)
     except Exception as exc:
         _handle_error(exc)
-
-
-if __name__ == "__main__":
-    app()
-    sys.exit(0)

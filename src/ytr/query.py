@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
-from ytr.exporter import rebuild_context_from_markdown
-from ytr.models import TranscriptSegment, VideoContext, YtrError
+from .exporter import rebuild_context_from_markdown
+from .models import TranscriptSegment, VideoContext, YtrError
+
+log = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -73,7 +76,9 @@ def _collect_sources(target: Path) -> list[tuple[Path, VideoContext]]:
     return sources
 
 
-def _extract_window(segments: list[TranscriptSegment], idx: int, window: int) -> list[dict[str, Any]]:
+def _extract_window(
+    segments: list[TranscriptSegment], idx: int, window: int
+) -> list[dict[str, Any]]:
     if window <= 0:
         return []
     lo = max(0, idx - window)

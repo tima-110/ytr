@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "video_id": "dQw4w9WgXcQ",
+  "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "generated_at": "2026-11-27T12:00:00+00:00",
+  "fetched_elements": ["metadata", "transcript"],
+  "warnings": [],
+  "metadata": {
+    "title": "AI Agents: \"Zero to Hero\" [2026]",
+    "channel": "Tech: Lab",
+    "upload_date": "20261120",
+    "duration_seconds": 300,
+    "description": "See https://example.com/a",
+    "description_links": ["https://example.com/a"],
+    "tags": ["agents", "python:cli"],
+    "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  "transcript_source": "youtube-transcript-api",
+  "transcript_cleaned": true,
+  "transcript": [
+    {"start": 0.0, "end": 5.0, "timestamp": "00:00:00", "text": "Intro to the system"},
+    {
+      "start": 5.0,
+      "end": 12.0,
+      "timestamp": "00:00:05",
+      "text": "Circuit breaker stops ip blocked batches immediately"
+    },
+    {
+      "start": 12.0,
+      "end": 18.0,
+      "timestamp": "00:00:12",
+      "text": "Then retry later using the remaining ids file"
+    }
+  ],
+  "transcript_text": "[00:00:00] Intro to the system\n[00:00:05] Circuit breaker stops ip blocked batches immediately\n[00:00:12] Then retry later using the remaining ids file"
+}
