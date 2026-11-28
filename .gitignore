@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS metadata
+.DS_Store
+
+# Local environment
+.env
+
+# State / databases
+*.db
+*.sqlite
+
+# Credentials — ignored by name, never by extension.
+# NOTE: do NOT blanket-ignore *.json; context JSON and manifests are reviewable artifacts.
+oauth/
+*.pem
+*.token
+credentials.json
+token.json
