@@ -16,7 +16,7 @@ re-open a settled decision.
 - Python 3.12+, Typer CLI, `rich` output, Pydantic v2 config, `platformdirs` paths
 - src-layout; `src/ytr/cli.py` holds the app, `src/ytr/main.py` is the entry wrapper
 - `yt-dlp` on `PATH` does all media work (`src/ytr/proc.py` wraps it with retries)
-- Tests: 82, fully offline, `tmp_path` everywhere (an autouse `no_network` fixture
+- Tests: 112, fully offline, `tmp_path` everywhere (an autouse `no_network` fixture
   in `tests/conftest.py` patches the probe so no test reaches YouTube)
 - Gates: `ruff check`, `ruff format --check`, `pyright`, `pytest`
 
@@ -42,6 +42,8 @@ re-open a settled decision.
 - Add `--config`/`--profile` to the command, or document why the root callback
   covers it.
 - Add a `--help` smoke test to `tests/test_cli.py` and a row to the README table.
+  If it writes a file, resolve the destination through `ytr.output` — never a new
+  inline `expanduser().resolve()` — and add a case to `tests/test_output.py`.
 - Update `docs/config-guide.md` if it reads any new config key.
 
 ## If you add a config key

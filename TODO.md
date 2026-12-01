@@ -406,7 +406,7 @@ reporting.
 
 ## 11. `cli.py` has passed the size the spec set for splitting it — DEFERRED
 
-`src/ytr/cli.py` is **605 lines**, past the ~500-line point at which
+`src/ytr/cli.py` is **723 lines**, past the ~500-line point at which
 `~/practices/cli-standards.md` §2 and the spec's own rule say a single module
 converts to a `cli/` package with one submodule per command group registered via
 `app.add_typer()`.
@@ -425,3 +425,75 @@ When it is eventually done, the two options are:
       flat re-export surface. Run all four gates per moved group.
 - [ ] **Or raise the threshold:** amend the spec's ~500-line rule and record the
       deviation, if a 600-line module reads better than seven small ones here.
+
+---
+
+## 12. Output destinations unified, and the write path with them (2026-12-01)
+
+Two defects found by reading the code rather than by a failing test, then fixed
+together because they shared a root cause: **there was no single authority for
+"where does this command write, and how".**
+
+### Defect 1 — no shared rule for where a file goes
+
+Five commands resolved an output path independently and the resolvers already
+disagreed: ``state.py`` expanded ``~`` but never resolved, the CLI resolved *and*
+rewrote trailing newlines, ``exporter.py`` kept two mutually exclusive branches
+whose precedence was undocumented, and ``batch.py`` composed a fourth. Visible
+consequences:
+
+- ``ytr fetch ID --out test.json`` wrote ``./test.json`` into whatever cwd the
+  run happened to start from.
+- ``ytr export ctx.json --out ./somedir`` wrote a **file named `somedir`** —
+  ``--out`` was never recognised as a directory.
+- ``out_dir`` / ``YTR_OUT_DIR`` was silently ignored by ``fetch``, ``query``,
+  ``rebuild-context``, and ``playlist``, while the config guide presented it as
+  the output location.
+- ``cli.py:406`` read ``out_dir or Path(cfg.out_dir or ".")`` — a dead ``or "."``
+  today, because ``model_post_init`` always fills ``out_dir``, but it would have
+  littered the cwd silently the day the invariant broke.
+
+### Defect 2 — the write mechanism differed per command
+
+``batch`` and ``exporter`` went through ``state.atomic_write_text``; ``fetch``,
+``playlist``, ``query``, ``rebuild-context``, ``export`` (via ``_emit_output``)
+and ``init`` used a plain ``write_text``. CLAUDE.md's "all writes are atomic" was
+therefore true of four sites and false of six.
+
+### What changed
+
+- **New `src/ytr/output.py`** — the one resolver and writer. ``deliver_output``
+  is the only place an output path is resolved, and every write goes through
+  ``atomic_write_text``. ``exporter.py`` is now pure rendering: it lost its
+  resolver entirely, so the fourth inline resolver is gone.
+- **`--out PATH` removed**; every write command takes ``--out-dir`` +
+  ``--filename`` + ``--stdout``. ``--filename`` must be a bare basename — a path
+  separator, ``..``, or an absolute path exits ``2``, so a write cannot be aimed
+  outside ``--out-dir``.
+- **`fetch`, `export`, `rebuild-context` write a file by default**; ``playlist``,
+  ``query``, ``probe`` still print, because ``ytr playlist ... | ytr batch -`` is
+  a documented pipeline that depends on it. ``playlist``/``query`` accept
+  ``--out-dir`` plus a *required* ``--filename`` rather than inventing a name.
+- **New config key ``context_filename_template``** (default
+  ``{video_id}_context.json``) alongside the existing ``filename_template``, so
+  JSON payloads and rendered text have separate naming rules. The ``.md`` →
+  ``.txt`` swap moved into one place and now covers both spellings (``fetch``'s
+  ``--format text`` and ``export``'s ``--format txt`` — which is a bug this work
+  introduced and its own test caught).
+- **``Wrote:`` moved to stderr**, so a stdout redirect receives exactly the
+  payload.
+- **A stray template placeholder is now a clean `Error:` + exit 1.** It used to
+  raise an uncaught ``KeyError`` and print a traceback at three call sites.
+
+### Still to do
+
+- [ ] **Notify any downstream consumer that parsed `fetch`/`export`/
+      `rebuild-context` stdout**, exactly as with the exit-code renumbering
+      (§6). At `0.1.0` with no downstream this is cheap now and expensive later:
+      those commands must add ``--stdout``.
+- [ ] Confirm `fetch`'s new default against the real network — the IP block makes
+      the pre-flight probe abort before any item runs, so this was verified
+      offline only (mocked fetch), as were the no-captions batch and per-item
+      interrupt survival.
+- [ ] ``cli.py`` is now **723 lines**, further past the split threshold. §11's
+      deferral still holds, but the margin is gone.

@@ -65,10 +65,26 @@ method removes that fallback entirely — `methods = ["api"]` never invokes
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `out_dir` | string | platform data dir + `/transcripts` | Directory for exported transcripts. |
-| `context_dir` | string | unset (same as `out_dir`) | Directory for context JSON payloads. |
-| `filename_template` | string | `{video_id}_transcript.md` | Filename pattern; `{video_id}` is substituted. |
+| `out_dir` | string | platform data dir + `/transcripts` | Directory for every artifact a command writes. |
+| `context_dir` | string | unset (same as `out_dir`) | Directory for context JSON payloads written by `batch`. |
+| `filename_template` | string | `{video_id}_transcript.md` | Filename pattern for rendered Markdown/text; `{video_id}` is substituted. |
+| `context_filename_template` | string | `{video_id}_context.json` | Filename pattern for `VideoContext` JSON payloads. |
 | `tags` | list or CSV string | `[]` | Frontmatter tags added to exported Markdown. |
+
+`out_dir` is the single default destination, so it applies to `fetch`, `export`,
+`rebuild-context`, and `batch` alike. Before 2026-12-01 it only applied to `batch`
+and `export`; the other commands took a literal `--out PATH` and wrote wherever
+that path pointed, which usually meant the current working directory.
+
+Each `--filename`/`--out-dir` value must be a bare name, so a write can never be
+aimed outside the chosen directory — `--filename sub/out.json` is a usage error
+(exit `2`), not a nested directory. `--stdout` prints the payload instead and
+leaves `out_dir` untouched.
+
+**Only `{video_id}` is substituted.** Any other placeholder — `{title}`,
+`{channel}` — is a configuration error naming the keys that are available, not a
+silently empty filename and not a traceback.
+
 | `data_dir` | string | `platformdirs.user_data_dir("ytr")` | Root for `ytr`'s own data. `out_dir` is resolved relative to this when `out_dir` is unset. |
 | `log_dir` | string | `platformdirs.user_log_dir("ytr")` | Root for `ytr`'s own logs. Created by `ytr init`. |
 
@@ -88,6 +104,16 @@ never land in the current working directory by accident:
 
 Home-relative paths are expanded, so `out_dir = "~/research/youtube"` works as
 expected. Both `out_dir` and `context_dir` are expanded with `~`.
+
+### A naming template is also a parsing rule
+
+`ytr rebuild-context` recovers the video id from a *filename* when the frontmatter
+does not carry one, by stripping a trailing `_transcript`
+(`src/ytr/exporter.py`). That inverts the default `filename_template`, so the two
+are quietly coupled: a template such as `{video_id}.md` still exports fine, but a
+file it produced then rebuilds with a video id of `dQw4w9WgXcQ_transcript` rather
+than `dQw4w9WgXcQ`. If you change `filename_template`, re-run a rebuild against a
+file written by the new template before trusting it.
 
 ### Rate limiting
 
@@ -187,6 +213,7 @@ snake case:
 | `YTR_CONTEXT_DIR` | `context_dir` |
 | `YTR_TAGS` | `tags` |
 | `YTR_FILENAME_TEMPLATE` | `filename_template` |
+| `YTR_CONTEXT_FILENAME_TEMPLATE` | `context_filename_template` |
 | `YTR_DELAY` | `delay` |
 | `YTR_JITTER` | `jitter` |
 | `YTR_FAIL_DELAY` | `fail_delay` |

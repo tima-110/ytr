@@ -13,7 +13,6 @@ import yaml
 from .cleaner import parse_vtt_timestamp, render_transcript_text
 from .extractor import canonical_watch_url, fetch_metadata
 from .models import TranscriptSegment, VideoContext, VideoMetadata, YtrError
-from .state import atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -69,32 +68,14 @@ def export_transcript(
     ctx: VideoContext,
     *,
     fmt: str = "md",
-    out_path: Path | None = None,
-    out_dir: Path | None = None,
-    filename_template: str = "{video_id}_transcript.md",
     extra_tags: list[str] | None = None,
-) -> tuple[str, Path | None]:
-    """Render transcript content and optionally write it to disk."""
+) -> str:
+    """Render transcript content. Deciding where it goes is `ytr.output`'s job."""
     if fmt == "md":
-        rendered = render_transcript_markdown(ctx, extra_tags=extra_tags)
-    elif fmt == "txt":
-        rendered = render_transcript_plain(ctx)
-    else:
-        raise YtrError(f"Unsupported export format: {fmt}")
-
-    target: Path | None = None
-    if out_path is not None:
-        target = out_path.expanduser().resolve()
-    elif out_dir is not None:
-        ext_name = filename_template.format(video_id=ctx.video_id)
-        if fmt == "txt" and ext_name.endswith(".md"):
-            ext_name = ext_name[:-3] + ".txt"
-        target = out_dir.expanduser().resolve() / ext_name
-
-    if target is not None:
-        atomic_write_text(target, rendered)
-
-    return rendered, target
+        return render_transcript_markdown(ctx, extra_tags=extra_tags)
+    if fmt == "txt":
+        return render_transcript_plain(ctx)
+    raise YtrError(f"Unsupported export format: {fmt}")
 
 
 def parse_frontmatter_and_body(markdown_text: str) -> tuple[dict[str, Any], str]:

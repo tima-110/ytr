@@ -146,3 +146,46 @@ its own side calls; any suite that "passes locally" against a live third party.
 **Global?** Yes — distinct from the 2026-11-13 autouse-guard entry: that one is
 about fakes being available but unused, this one is about the caller's own calls
 being invisible to the patch you wrote.
+---
+
+### 2026-12-01: A Default Naming Convention Is Also a Parsing Convention
+**Context:** Unifying output paths meant adding a `context_filename_template`
+alongside the existing `filename_template`. Reading `rebuild_context_from_markdown`
+to see what the new template would affect, I found it recovers a video id *from
+the filename* when frontmatter lacks one, via `stem.removesuffix("_transcript")` —
+which inverts the default template exactly. A template of `{video_id}.md` exports
+cleanly and then rebuilds with a video id of `dQw4w9WgXcQ_transcript`. Nothing in
+either function's docstring mentioned the coupling, and no test covers it.
+**Insight:** A naming default is rarely only a naming default. When one function
+writes a name and another parses it back, the format is a data contract between
+them, and changing either side silently breaks the round trip in the direction
+nobody tested. The tell is string surgery on a filename (`removesuffix`, a regex
+on a stem, a split on `_`) sitting far from the code that produced the name.
+**Apply when:** Changing any default filename, extension, or directory layout;
+before deleting or renaming a naming constant that is "obviously just a default".
+**Global?** Yes — the pattern is "write-side and read-side share an implicit
+format", which appears in log filenames, cache keys, and API path conventions
+in any language.
+
+---
+
+### 2026-12-01: Four Inline Resolvers for One Concept Drift Before Anyone Notices
+**Context:** `ytr` had five commands that each wrote a file. Fixing a reported
+`out_dir` complaint turned into a refactor because there was no shared resolver:
+`state.py` expanded `~` but did not resolve; the CLI resolved *and* appended a
+missing trailing newline; `exporter.py` had two mutually exclusive `--out`/
+`--out-dir` branches whose precedence was undocumented (and `--out ./somedir`
+wrote a file *named* `somedir`); `batch.py` composed a fourth. Each looked
+reasonable alone. The documented claim "all writes are atomic" was true of four
+call sites and false of six.
+**Insight:** N helpers that each "just do it slightly differently" for one
+concept is not a style problem — it is where the bugs live, because each one is
+individually defensible and no single one is wrong enough to get a test. Two
+specific smells: (a) the same normalization applied in some paths and not others
+(`resolve` here, `expanduser` there), and (b) a documented invariant that names
+the obvious call sites and misses the incidental ones. The fix is one function
+that owns the concept, plus a test per rule rather than per caller.
+**Apply when:** Reviewing any codebase where the same operation appears in N
+places; before adding a new command that writes a file.
+**Global?** Yes — language-independent, and the cost is paid by every future
+change that has to reason about which of the N variants it is relying on.

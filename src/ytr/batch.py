@@ -19,6 +19,11 @@ from .extractor import (
     probe_connectivity,
 )
 from .models import ExitCode, IpBlockedError, NoCaptionsError, YtrError
+from .output import (
+    DEFAULT_CONTEXT_TEMPLATE,
+    DEFAULT_TRANSCRIPT_TEMPLATE,
+    apply_template,
+)
 from .playlist import fetch_playlist_entries
 from .state import atomic_write_text
 
@@ -133,7 +138,8 @@ def run_batch(
     out_dir: Path,
     context_dir: Path | None = None,
     export_md: bool = True,
-    filename_template: str = "{video_id}_transcript.md",
+    filename_template: str = DEFAULT_TRANSCRIPT_TEMPLATE,
+    context_filename_template: str = DEFAULT_CONTEXT_TEMPLATE,
     tags: list[str] | None = None,
     max_comments: int = 20,
     languages: list[str] | None = None,
@@ -232,8 +238,10 @@ def run_batch(
     item_logs: list[dict[str, Any]] = []
 
     for idx, vid in enumerate(video_ids):
-        md_target = resolved_out / filename_template.format(video_id=vid)
-        ctx_target = (resolved_ctx_dir or resolved_out) / f"{vid}_context.json"
+        md_target = resolved_out / apply_template(filename_template, video_id=vid)
+        ctx_target = (resolved_ctx_dir or resolved_out) / apply_template(
+            context_filename_template, video_id=vid
+        )
 
         already_exists = (export_md and "transcript" in active_elements and md_target.exists()) or (
             not (export_md and "transcript" in active_elements) and ctx_target.exists()

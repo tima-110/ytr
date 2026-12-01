@@ -13,7 +13,7 @@ from rich.console import Console
 
 from . import __version__
 from .batch import resolve_batch_inputs, run_batch
-from .config import DEFAULT_CONFIG_PATH, load_config
+from .config import DEFAULT_CONFIG_PATH, YtrConfig, load_config
 from .exporter import (
     export_transcript,
     rebuild_context_from_markdown,
@@ -22,8 +22,18 @@ from .exporter import (
 )
 from .extractor import fetch_video_context, probe_connectivity, resolve_elements
 from .models import ExitCode, VideoContext, YtrError
+from .output import (
+    apply_template,
+    config_out_dir,
+    deliver_output,
+    destination_filename,
+    emit_stdout,
+    normalize_filename,
+    require_filename_with_out_dir,
+)
 from .playlist import fetch_playlist_entries
 from .query import format_query_text, query_transcripts
+from .state import atomic_write_text
 
 app = typer.Typer(
     name="ytr",
@@ -53,6 +63,8 @@ max_comments = 20
 # context_dir = "./contexts"
 tags = []
 filename_template = "{video_id}_transcript.md"
+# Name pattern for VideoContext JSON payloads (used by fetch and rebuild-context)
+# context_filename_template = "{video_id}_context.json"
 delay = 10.0
 jitter = 3.0
 fail_delay = 15.0
@@ -86,7 +98,8 @@ Environment variables (CLI flags > env vars > config file > defaults):
   YTR_OUT_DIR            output directory for transcripts
   YTR_CONTEXT_DIR        directory for context JSON payloads
   YTR_TAGS               comma-separated frontmatter tags
-  YTR_FILENAME_TEMPLATE  output filename template
+  YTR_FILENAME_TEMPLATE  output filename template for rendered transcripts
+  YTR_CONTEXT_FILENAME_TEMPLATE  output filename template for context JSON payloads
   YTR_DELAY              seconds between videos
   YTR_JITTER             random +/- jitter seconds
   YTR_FAIL_DELAY         cooldown after a failure
@@ -120,14 +133,30 @@ def _split_csv(value: str | None) -> list[str] | None:
     return items or None
 
 
-def _emit_output(text: str, out: Path | None) -> None:
-    if out is not None:
-        target = out.expanduser().resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
-        console.print(f"[green]Wrote:[/green] {target}")
-    else:
-        typer.echo(text, nl=not text.endswith("\n"))
+def _emit_artifact(
+    rendered: str,
+    *,
+    out_dir: Path,
+    filename: str | None,
+    to_stdout: bool,
+) -> Path | None:
+    """Write a rendered payload to its artifact, or emit it to stdout.
+
+    One decision point shared by every write command: ``--stdout`` (or the
+    absence of any derivable filename) prints, anything else writes atomically
+    through ``ytr.output.deliver_output``.
+    """
+    if to_stdout or filename is None:
+        emit_stdout(rendered)
+        return None
+    return deliver_output(rendered, out_dir=out_dir, filename=filename)
+
+
+def _artifact_name(fmt: str, video_id: str, cfg: YtrConfig) -> str:
+    """The default artifact name for a format: JSON payloads and rendered text
+    have separate templates, because they are separate kinds of artifact."""
+    template = cfg.context_filename_template if fmt == "json" else cfg.filename_template
+    return apply_template(template, fmt=fmt, video_id=video_id)
 
 
 def _handle_error(exc: Exception) -> None:
@@ -168,7 +197,7 @@ def init_cmd(
         console.print(f"[yellow]Config already exists:[/yellow] {target}")
         raise typer.Exit(code=0)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(_DEFAULT_CONFIG_TOML, encoding="utf-8")
+    atomic_write_text(target, _DEFAULT_CONFIG_TOML)
 
     import platformdirs
 
@@ -213,9 +242,17 @@ def fetch_cmd(
         Literal["json", "text", "md"],
         typer.Option("--format", help="Output format: json, text, or md."),
     ] = "json",
-    out: Annotated[
-        Path | None, typer.Option("--out", help="Write output to file (default: stdout).")
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Output directory (default: config out_dir)."),
     ] = None,
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Output filename (bare name, no path separators)."),
+    ] = None,
+    to_stdout: Annotated[
+        bool, typer.Option("--stdout", help="Write the payload to stdout instead of a file.")
+    ] = False,
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
@@ -225,6 +262,8 @@ def fetch_cmd(
     ] = None,
 ) -> None:
     """Fetch selected elements for a single YouTube video."""
+    # Resolved before the try block so a path-shaped --filename is a usage error.
+    out_name = normalize_filename(filename) if filename else None
     try:
         cfg = load_config(profile=profile, config_path=config)
         elements = resolve_elements(
@@ -252,7 +291,19 @@ def fetch_cmd(
             rendered = render_transcript_markdown(ctx, extra_tags=cfg.tags)
         else:
             raise YtrError(f"Unsupported format '{fmt}'. Choose json, text, or md.")
-        _emit_output(rendered, out)
+        name = destination_filename(
+            filename=out_name,
+            to_stdout=to_stdout,
+            template=_artifact_name(fmt, ctx.video_id, cfg),
+            fmt=fmt,
+            video_id=ctx.video_id,
+        )
+        _emit_artifact(
+            rendered,
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
+            filename=name,
+            to_stdout=to_stdout,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -267,9 +318,17 @@ def playlist_cmd(
     limit: Annotated[
         int | None, typer.Option("--limit", help="Maximum number of entries to return.")
     ] = None,
-    out: Annotated[
-        Path | None, typer.Option("--out", help="Write output to file (default: stdout).")
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Output directory; requires --filename."),
     ] = None,
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Output filename (bare name, no path separators)."),
+    ] = None,
+    to_stdout: Annotated[
+        bool, typer.Option("--stdout", help="Write the payload to stdout (the default).")
+    ] = False,
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
@@ -279,6 +338,9 @@ def playlist_cmd(
     ] = None,
 ) -> None:
     """Extract video IDs and basic metadata from a playlist or channel."""
+    # Checked before the try so the missing --filename is a usage error, not exit 1.
+    require_filename_with_out_dir(out_dir is not None, filename, "playlist")
+    out_name = normalize_filename(filename) if filename else None
     try:
         cfg = load_config(profile=profile, config_path=config)
         entries = fetch_playlist_entries(
@@ -296,7 +358,12 @@ def playlist_cmd(
             rendered = "\n".join(json.dumps(e.to_dict(), ensure_ascii=True) for e in entries)
         else:
             raise YtrError(f"Unsupported format '{fmt}'. Choose ids, json, or jsonl.")
-        _emit_output(rendered, out)
+        _emit_artifact(
+            rendered,
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
+            filename=out_name,
+            to_stdout=to_stdout,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -403,10 +470,11 @@ def batch_cmd(
         summary = run_batch(
             ids,
             elements=elements,
-            out_dir=out_dir or Path(cfg.out_dir or "."),
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
             context_dir=context_dir or (Path(cfg.context_dir) if cfg.context_dir else None),
             export_md=export_md,
             filename_template=cfg.filename_template,
+            context_filename_template=cfg.context_filename_template,
             tags=_split_csv(tags) if tags is not None else cfg.tags,
             max_comments=max_comments if max_comments is not None else cfg.max_comments,
             languages=_split_csv(lang) or cfg.lang,
@@ -494,9 +562,17 @@ def query_cmd(
         Literal["json", "text"],
         typer.Option("--format", help="Output format: json or text."),
     ] = "json",
-    out: Annotated[
-        Path | None, typer.Option("--out", help="Write output to file (default: stdout).")
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Output directory; requires --filename."),
     ] = None,
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Output filename (bare name, no path separators)."),
+    ] = None,
+    to_stdout: Annotated[
+        bool, typer.Option("--stdout", help="Write the payload to stdout (the default).")
+    ] = False,
     profile: Annotated[
         str | None, typer.Option("--profile", help="Config profile name from config.toml.")
     ] = None,
@@ -506,8 +582,10 @@ def query_cmd(
     ] = None,
 ) -> None:
     """Search transcript evidence with [HH:MM:SS] timestamps."""
+    require_filename_with_out_dir(out_dir is not None, filename, "query")
+    out_name = normalize_filename(filename) if filename else None
     try:
-        load_config(profile=profile, config_path=config)
+        cfg = load_config(profile=profile, config_path=config)
         result = query_transcripts(path, query, top_k=top_k, window=window)
         if fmt == "json":
             rendered = json.dumps(result, indent=2, ensure_ascii=True)
@@ -515,7 +593,12 @@ def query_cmd(
             rendered = format_query_text(result)
         else:
             raise YtrError(f"Unsupported format '{fmt}'. Choose json or text.")
-        _emit_output(rendered, out)
+        _emit_artifact(
+            rendered,
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
+            filename=out_name,
+            to_stdout=to_stdout,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -528,9 +611,16 @@ def export_cmd(
         typer.Option("--format", help="Export format: md or txt."),
     ] = "md",
     out_dir: Annotated[
-        Path | None, typer.Option("--out-dir", help="Output directory for exported file.")
+        Path | None,
+        typer.Option("--out-dir", help="Output directory (default: config out_dir)."),
     ] = None,
-    out: Annotated[Path | None, typer.Option("--out", help="Explicit output file path.")] = None,
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Output filename (bare name, no path separators)."),
+    ] = None,
+    to_stdout: Annotated[
+        bool, typer.Option("--stdout", help="Write the payload to stdout instead of a file.")
+    ] = False,
     tags: Annotated[
         str | None, typer.Option("--tags", help="Comma-separated frontmatter tags.")
     ] = None,
@@ -546,24 +636,32 @@ def export_cmd(
     ] = None,
 ) -> None:
     """Export a VideoContext JSON payload to Markdown (safe YAML frontmatter) or plain text."""
+    out_name = normalize_filename(filename) if filename else None
     try:
         cfg = load_config(profile=profile, config_path=config)
         src = context_json.expanduser().resolve()
         if not src.is_file():
             raise YtrError(f"Context JSON file not found: {src}")
         ctx = VideoContext.from_dict(json.loads(src.read_text(encoding="utf-8")))
-        rendered, written = export_transcript(
+        rendered = export_transcript(
             ctx,
             fmt=fmt,
-            out_path=out,
-            out_dir=out_dir,
-            filename_template=filename_template or cfg.filename_template,
             extra_tags=_split_csv(tags) if tags is not None else cfg.tags,
         )
-        if written is not None:
-            typer.echo(str(written))
-        else:
-            typer.echo(rendered, nl=not rendered.endswith("\n"))
+        template = filename_template or cfg.filename_template
+        _emit_artifact(
+            rendered,
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
+            filename=out_name
+            or destination_filename(
+                filename=None,
+                to_stdout=to_stdout,
+                template=template,
+                fmt=fmt,
+                video_id=ctx.video_id,
+            ),
+            to_stdout=to_stdout,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -573,10 +671,17 @@ def rebuild_context_cmd(
     transcript_md: Annotated[
         Path, typer.Argument(help="Path to a saved transcript Markdown file.")
     ],
-    out: Annotated[
+    out_dir: Annotated[
         Path | None,
-        typer.Option("--out", help="Write reconstructed JSON to file (default: stdout)."),
+        typer.Option("--out-dir", help="Output directory (default: config out_dir)."),
     ] = None,
+    filename: Annotated[
+        str | None,
+        typer.Option("--filename", help="Output filename (bare name, no path separators)."),
+    ] = None,
+    to_stdout: Annotated[
+        bool, typer.Option("--stdout", help="Write the payload to stdout instead of a file.")
+    ] = False,
     fetch_metadata_flag: Annotated[
         bool,
         typer.Option("--fetch-metadata", help="Re-fetch full metadata via yt-dlp."),
@@ -590,6 +695,7 @@ def rebuild_context_cmd(
     ] = None,
 ) -> None:
     """Reconstruct a VideoContext JSON file from a saved transcript Markdown file."""
+    out_name = normalize_filename(filename) if filename else None
     try:
         cfg = load_config(profile=profile, config_path=config)
         ctx = rebuild_context_from_markdown(
@@ -600,6 +706,18 @@ def rebuild_context_cmd(
             insecure=cfg.ytdlp_insecure,
         )
         rendered = json.dumps(ctx.to_dict(), indent=2, ensure_ascii=True)
-        _emit_output(rendered, out)
+        _emit_artifact(
+            rendered,
+            out_dir=out_dir if out_dir is not None else config_out_dir(cfg),
+            filename=out_name
+            or destination_filename(
+                filename=None,
+                to_stdout=to_stdout,
+                template=cfg.context_filename_template,
+                fmt="json",
+                video_id=ctx.video_id,
+            ),
+            to_stdout=to_stdout,
+        )
     except Exception as exc:
         _handle_error(exc)

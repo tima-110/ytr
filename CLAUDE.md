@@ -10,14 +10,14 @@ an IP-block circuit breaker, transcript query, and safe-YAML Markdown export.
 - **CLI:** Typer (`typer`, *not* the non-existent `typer[all]` extra), output via `rich`
 - **Config:** TOML + Pydantic v2, paths via `platformdirs`
 - **External tool:** `yt-dlp` on `PATH` (through `src/ytr/proc.py`)
-- **Layout:** src-layout, single `cli.py` (605 lines — past the ~500-line point
+- **Layout:** src-layout, single `cli.py` (723 lines — past the ~500-line point
   where the spec says it should become a `cli/` package; see TODO.md §11)
 
 ## Install & run
 
 ```bash
 pip install -e ".[dev]"   # editable dev install
-pytest                    # 82 tests, all offline
+pytest                    # 112 tests, all offline
 ```
 
 Entry points: `ytr.main:main` (console script) and `python -m ytr`. Both import
@@ -56,10 +56,27 @@ was a change made on 2026-11-28 (it used to be `./transcripts`) — the spec's
 command table documented `./transcripts`, and the config table now documents the
 platform default instead.
 
-**All writes are atomic.** `src/ytr/state.py:atomic_write_text` writes a temp
-file in the same directory then `Path.replace()`. Manifest, retry file, context
-JSON, and exported Markdown all go through it. An interrupt leaves a temp file
-behind, never a truncated manifest.
+**Output destination is one rule, not five.** Changed 2026-12-01. `fetch`,
+`export`, and `rebuild-context` write a file into `out_dir` by default (they used
+to print to stdout); `playlist`, `query`, and `probe` still print, because
+`ytr playlist ... | ytr batch -` depends on it. `--out PATH` is gone — a flag that
+accepted both a directory and a file is how `--out ./somedir` wrote a file named
+`somedir`. In its place every write command takes `--out-dir` plus `--filename`,
+where `--filename` must be a **bare basename** (rejected with exit `2` otherwise,
+so a write cannot escape the directory), and `--stdout` prints instead. Default
+names come from `filename_template` for rendered text and
+`context_filename_template` for context JSON. Naming and writing both live in
+`src/ytr/output.py`; `exporter.py` renders and nothing else. This is a breaking
+change at `0.1.0` — a downstream consumer that parsed `fetch`'s stdout must add
+`--stdout`.
+
+**All writes are atomic, through one authority.** `src/ytr/state.py:atomic_write_text`
+writes a temp file in the same directory then `Path.replace()`. Every artifact —
+manifest, retry file, context JSON, exported Markdown, and the config file `init`
+writes — goes through `src/ytr/output.py:deliver_output`, which is the only place
+an output path is resolved. An interrupt leaves a temp file behind, never a
+truncated manifest. (This claim was an overclaim until 2026-12-01: five commands
+wrote with a plain `write_text` and each resolved its own path.)
 
 **Batch state is per-item.** Context JSON is written as each video succeeds,
 before the next one is attempted, so a failure or Ctrl-C preserves completed
@@ -138,6 +155,7 @@ modules raise.
 | `src/ytr/query.py` | Timestamped transcript search |
 | `src/ytr/cleaner.py` | VTT/XML parsing, dedup and overlap cleaning |
 | `src/ytr/proc.py` | yt-dlp argv + retrying subprocess calls |
+| `src/ytr/output.py` | The one output-path resolver + writer (`deliver_output`) |
 | `src/ytr/state.py` | Atomic writes |
 | `src/ytr/main.py` | Guarded `main()` — the console-script entry point |
 | `src/ytr/__main__.py` | `python -m ytr` |
@@ -145,6 +163,7 @@ modules raise.
 | `tests/test_cli.py` | CliRunner smoke tests, help/version, exit codes |
 | `tests/test_proc.py` | Retry waits, argv, rate-limit detection |
 | `tests/test_state_and_breaker.py` | Atomic writes, breaker scope, interrupt safety |
+| `tests/test_output.py` | Destination resolution, basename invariant, template rules |
 | `tests/fixtures/sample_context.json` | Representative context for export tests |
 | `.github/workflows/ci.yml` | pytest → ruff → pyright → wheel → install |
 | `.context/lessons.md` | Project lessons |

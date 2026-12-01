@@ -13,19 +13,21 @@ from ytr.exporter import (
     rebuild_context_from_markdown,
 )
 from ytr.models import VideoContext
+from ytr.output import deliver_output
 from ytr.query import format_query_text, query_transcripts
 
 
 def test_yaml_frontmatter_safety_and_roundtrip(
     sample_context: VideoContext, tmp_path: Path
 ) -> None:
-    rendered, written = export_transcript(
+    rendered = export_transcript(
         sample_context,
         fmt="md",
-        out_dir=tmp_path,
         extra_tags=["research/youtube", "raw-transcript"],
     )
-    assert written is not None
+    written = deliver_output(
+        rendered, out_dir=tmp_path, filename=f"{sample_context.video_id}_transcript.md"
+    )
     assert written.is_file()
 
     # Verify valid YAML even with colons, quotes, and brackets in title
@@ -46,7 +48,11 @@ def test_yaml_frontmatter_safety_and_roundtrip(
 
 
 def test_query_directory_and_context_window(sample_context: VideoContext, tmp_path: Path) -> None:
-    export_transcript(sample_context, fmt="md", out_dir=tmp_path)
+    deliver_output(
+        export_transcript(sample_context, fmt="md"),
+        out_dir=tmp_path,
+        filename=f"{sample_context.video_id}_transcript.md",
+    )
     (tmp_path / "extra_context.json").write_text(
         json.dumps(sample_context.to_dict()), encoding="utf-8"
     )

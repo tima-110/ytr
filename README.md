@@ -27,14 +27,15 @@ ytr init
 # Pre-flight check: reachability, rate limit, IP block, captions
 ytr probe --json
 
-# Default fetch: metadata + cleaned transcript (comments off by default)
-ytr fetch dQw4w9WgXcQ --out ctx.json
+# Default fetch: metadata + cleaned transcript (comments off by default).
+# Writes {video_id}_context.json into out_dir -- nothing on stdout.
+ytr fetch dQw4w9WgXcQ
 
 # Fetch individual elements
-ytr fetch dQw4w9WgXcQ --transcript --format text
+ytr fetch dQw4w9WgXcQ --transcript --format text   # ..._transcript.txt
 ytr fetch dQw4w9WgXcQ --metadata
-ytr fetch dQw4w9WgXcQ --metadata --comments --max-comments 15 --out ctx.json
-ytr fetch dQw4w9WgXcQ --all --out ctx.json
+ytr fetch dQw4w9WgXcQ --metadata --comments --max-comments 15 --filename mine.json
+ytr fetch dQw4w9WgXcQ --all --stdout | jq .        # pipe it instead of saving
 
 # Playlist discovery piped into a rate-aware batch fetch
 ytr playlist "https://www.youtube.com/playlist?list=PL..." | ytr batch - --out-dir ./transcripts
@@ -42,26 +43,54 @@ ytr playlist "https://www.youtube.com/playlist?list=PL..." | ytr batch - --out-d
 # Search a context JSON, saved transcript Markdown, or an entire directory
 ytr query ./transcripts "your query" --top-k 5 --window 1
 
-# Export transcript Markdown with safe YAML frontmatter, rebuild context JSON
+# Export transcript Markdown with safe YAML frontmatter, rebuild context JSON.
+# Both write into out_dir by default; --stdout prints instead.
 ytr export ctx.json --out-dir ./transcripts --tags research,video
-ytr rebuild-context ./transcripts/dQw4w9WgXcQ_transcript.md --out rebuilt.json
+ytr rebuild-context ./transcripts/dQw4w9WgXcQ_transcript.md --out-dir ./transcripts
 ```
 
 ## Commands
 
 | Command | Description | Key flags |
 | :--- | :--- | :--- |
-| `ytr fetch` | Fetch selected elements for one video | `--metadata`, `--transcript`, `--comments`, `--all`, `--format`, `--out` |
-| `ytr playlist` | List video IDs/metadata from a playlist or channel | `--format ids\|json\|jsonl`, `--limit` |
-| `ytr batch` | Rate-aware batch fetch over many videos | `--delay`, `--jitter`, `--max-consecutive-fails`, `--retry-file`, `--manifest`, `--skip-existing` |
+| `ytr fetch` | Fetch selected elements for one video | `--metadata`, `--transcript`, `--comments`, `--all`, `--format`, `--out-dir`, `--filename`, `--stdout` |
+| `ytr playlist` | List video IDs/metadata from a playlist or channel | `--format ids\|json\|jsonl`, `--limit`, `--out-dir`, `--filename`, `--stdout` |
+| `ytr batch` | Rate-aware batch fetch over many videos | `--delay`, `--jitter`, `--max-consecutive-fails`, `--out-dir`, `--context-dir`, `--retry-file`, `--manifest`, `--skip-existing` |
 | `ytr probe` | Diagnose reachability, rate limit, IP block, captions | `--json`, `--canary-id` |
-| `ytr query` | Search transcripts with timestamped context | `--top-k`, `--window`, `--format json\|text` |
-| `ytr export` | Render a `VideoContext` JSON to Markdown or text | `--format md\|txt`, `--out-dir`, `--tags` |
-| `ytr rebuild-context` | Reconstruct `VideoContext` JSON from saved Markdown | `--fetch-metadata`, `--out` |
+| `ytr query` | Search transcripts with timestamped context | `--top-k`, `--window`, `--format json\|text`, `--out-dir`, `--filename`, `--stdout` |
+| `ytr export` | Render a `VideoContext` JSON to Markdown or text | `--format md\|txt`, `--out-dir`, `--filename`, `--filename-template`, `--tags`, `--stdout` |
+| `ytr rebuild-context` | Reconstruct `VideoContext` JSON from saved Markdown | `--out-dir`, `--filename`, `--fetch-metadata`, `--stdout` |
 | `ytr init` | Create a default config file and platform directories | `--config` |
 
 Every command also accepts `--config`/`-c` and `--profile`. The root callback
 accepts `--version`/`-V`, `--verbose`, and `--debug`.
+
+## Where output goes
+
+One rule, shared by every command that writes a file: **the artifact lands in
+`out_dir` under a name derived from the video, and stdout stays empty.**
+`out_dir` defaults to `platformdirs.user_data_dir("ytr")/transcripts`, so a run
+from an arbitrary directory does not litter the working directory.
+
+- `--out-dir DIR` — choose the directory (beats the config and `YTR_OUT_DIR`)
+- `--filename NAME` — override the filename. Must be a **bare name**: a path
+  separator, `..`, or an absolute path is rejected with exit `2`, so a write can
+  never be aimed outside `--out-dir`
+- `--stdout` — print the payload instead of saving it. The `Wrote: <path>`
+  confirmation goes to stderr, so a stdout redirect receives exactly the payload
+
+Default names come from `filename_template` (`{video_id}_transcript.md`) for
+rendered Markdown/text and `context_filename_template`
+(`{video_id}_context.json`) for context JSON. A `.md` template becomes `.txt`
+when the format is text, so one template covers both.
+
+`fetch`, `export`, and `rebuild-context` **write a file by default** (changed
+2026-12-01; they used to print to stdout). `playlist`, `query`, and `probe` still
+print by default — `playlist` especially, since `ytr playlist ... | ytr batch -`
+depends on it — and accept `--out-dir` plus a required `--filename` when you do
+want a file. There is deliberately no `--out PATH` any more: a flag that accepted
+both a directory and a file is how `--out ./somedir` came to write a file named
+`somedir`.
 
 ## Exit Codes
 
@@ -120,6 +149,7 @@ read from the process environment (CLI flags still win):
 | `YTR_YTDLP_INSECURE` | `1` disables TLS verification (see below) |
 | `YTR_CANARY_VIDEO_ID` | Video used for the pre-flight probe |
 | `YTR_TAGS` / `YTR_FILENAME_TEMPLATE` | Markdown export tag list and filename pattern |
+| `YTR_CONTEXT_FILENAME_TEMPLATE` | Filename pattern for context JSON payloads |
 
 The complete list is printed by `ytr init`. If TLS verification against YouTube
 must be disabled on this machine (a TLS-inspecting proxy, for instance), set

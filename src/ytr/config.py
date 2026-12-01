@@ -11,6 +11,8 @@ from typing import Any
 import platformdirs
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from .output import DEFAULT_CONTEXT_TEMPLATE, DEFAULT_TRANSCRIPT_TEMPLATE
+
 log = logging.getLogger(__name__)
 
 APP_NAME = "ytr"
@@ -31,7 +33,8 @@ class YtrConfig(BaseModel):
     out_dir: str | None = None
     context_dir: str | None = None
     tags: list[str] = Field(default_factory=list)
-    filename_template: str = "{video_id}_transcript.md"
+    filename_template: str = DEFAULT_TRANSCRIPT_TEMPLATE
+    context_filename_template: str = DEFAULT_CONTEXT_TEMPLATE
     delay: float = 10.0
     jitter: float = 3.0
     fail_delay: float = 15.0
@@ -124,6 +127,7 @@ def load_config(
         "YTR_CONTEXT_DIR": "context_dir",
         "YTR_TAGS": "tags",
         "YTR_FILENAME_TEMPLATE": "filename_template",
+        "YTR_CONTEXT_FILENAME_TEMPLATE": "context_filename_template",
         "YTR_DELAY": "delay",
         "YTR_JITTER": "jitter",
         "YTR_FAIL_DELAY": "fail_delay",

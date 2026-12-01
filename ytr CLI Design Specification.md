@@ -78,13 +78,21 @@ Exit codes `0`, `1`, `2`, and `130` are reserved by `~/practices/cli-standards.m
 
 | Subcommand | Input | Primary Purpose | Default Output |
 | :---- | :---- | :---- | :---- |
-| `ytr fetch` | Video URL / ID | Extract targeted data elements for a single video | `VideoContext JSON (stdout)` |
+| `ytr fetch` | Video URL / ID | Extract targeted data elements for a single video | `{video_id}_context.json` in `out_dir` |
 | `ytr playlist` | Playlist URL | Extract video IDs and basic index metadata from a playlist/channel | List of Video IDs (stdout) |
 | `ytr batch` | URL file / Stdin | Process multiple video IDs with rate-limiting and fallback controls | Structured output directory |
 | `ytr probe` | \[Optional ID\] | Diagnostic check for IP blocks, rate limits, or missing captions | `ProbeResult JSON (stdout)` |
 | `ytr query` | Path & Query | Search transcript evidence with surrounding context windows | Match items JSON (stdout) |
-| `ytr export` | Context JSON | Render `VideoContext` JSON into Markdown or text formatted output | `.md file in target directory` |
-| `ytr rebuild-context` | Transcript `.md` | Reconstruct structured `VideoContext` JSON from a saved Markdown file | `VideoContext JSON (stdout)` |
+| `ytr export` | Context JSON | Render `VideoContext` JSON into Markdown or text formatted output | `{video_id}_transcript.md` in `out_dir` |
+| `ytr rebuild-context` | Transcript `.md` | Reconstruct structured `VideoContext` JSON from a saved Markdown file | `{video_id}_context.json` in `out_dir` |
+
+**Amended 2026-12-01:** the Default Output column for `fetch`, `export`, and
+`rebuild-context` earlier said `(stdout)`. Those three now write a file into
+`out_dir` and print nothing, so a run from an arbitrary cwd stops littering it;
+`--stdout` restores the old behaviour explicitly. `playlist`, `query`, and `probe`
+keep stdout as their default because `ytr playlist ... | ytr batch -` is a
+documented pipeline that depends on it. See the `--stdout` note in the command
+specifications below and `docs/config-guide.md`.
 
 ---
 
@@ -111,7 +119,10 @@ Fetches selected components for a single video. Supports bare 11-character IDs, 
 * `--methods TEXT`: Cascading extraction methods order \[default: `api,ytdlp,page`\].  
 * `--raw`: Skip duplicate and overlapping substring cleaning.  
 * `--format json|text|md`: Output format \[default: `json`\].  
-* `--out PATH`: Output target file path \[default: stdout\].  
+* `--out-dir PATH`: Output directory \[default: the resolved `out_dir`, i.e. `platformdirs.user_data_dir("ytr")/transcripts`].
+* `--filename TEXT`: Output filename. A **bare name only** — a path separator, `..`, or an absolute path is a usage error (exit `2`), so a write can never land outside `--out-dir`.
+* `--stdout`: Emit the payload to stdout instead of writing a file. The `Wrote:` confirmation goes to stderr, so a stdout redirect receives exactly the payload.
+* `--profile TEXT`: Configuration profile name to load defaults from.  
 * `--profile TEXT`: Configuration profile name to load defaults from.
 
 #### **Examples**
@@ -140,7 +151,9 @@ Extracts video IDs and basic index metadata from playlists or channel URLs using
 
 * `--format ids|json|jsonl`: Format of returned stream \[default: `ids`\].  
 * `--limit INT`: Maximum number of entries to extract.  
-* `--out PATH`: Target output path \[default: stdout\].
+* `--out-dir PATH`: Output directory. Requires `--filename`; this command has no derivable default name.
+* `--filename TEXT`: Output filename (bare name only, as above).
+* `--stdout`: Emit to stdout \[default\]. `ytr playlist ... | ytr batch -` depends on it.
 
 #### **Example**
 
@@ -241,7 +254,9 @@ Searches transcript files for matching textual evidence using an internal BM25-s
 * `--top-k INT`: Maximum matching fragments to return \[default: `8`\].  
 * `--window INT`: Number of preceding and following transcript segments to include around each match \[default: `0`\].  
 * `--format json|text`: Output formatting \[default: `json`\].  
-* `--out PATH`: Destination path for query results \[default: stdout\].
+* `--out-dir PATH`: Output directory. Requires `--filename`.
+* `--filename TEXT`: Output filename (bare name only, as above).
+* `--stdout`: Emit results to stdout \[default\].
 
 ---
 
@@ -252,10 +267,11 @@ Converts a `context.json` document into a rendered Markdown transcript containin
 #### **Options**
 
 * `--format md|txt`: Render target format \[default: `md`\].  
-* `--out-dir PATH`: Target output directory.  
-* `--out PATH`: Target output file path.  
+* `--out-dir PATH`: Target output directory \[default: the resolved `out_dir`\].  
+* `--filename TEXT`: Output filename (a bare name only). Beats `--filename-template`.  
 * `--tags TEXT`: Comma-separated list of additional user tags for YAML frontmatter.  
-* `--filename-template TEXT`: Formatting template for output naming \[default: `{video_id}_transcript.md`\].  
+* `--filename-template TEXT`: Formatting template for output naming \[default: `{video_id}_transcript.md`\]. **Amended 2026-12-01:** this template is also a *parsing* rule — `rebuild-context` strips a trailing `_transcript` to recover a video id from the filename, so a template that does not end in `_transcript` exports fine and then rebuilds with the wrong id. Only `{video_id}` is substituted; any other placeholder is a config error, never a traceback.  
+* `--stdout`: Emit the rendered payload to stdout instead of writing a file.  
 * `--profile TEXT`: Configuration profile name.
 
 ---
@@ -266,7 +282,9 @@ Parses a saved transcript Markdown document and reconstructs a valid `VideoConte
 
 #### **Options**
 
-* `--out PATH`: Output destination path \[default: stdout\].  
+* `--out-dir PATH`: Output directory \[default: the resolved `out_dir`\].
+* `--filename TEXT`: Output filename (a bare name only).
+* `--stdout`: Emit the reconstructed payload to stdout instead of writing a file.
 * `--fetch-metadata`: Execute a lightweight `yt-dlp` metadata fetch to populate missing metadata attributes.
 
 # **4\. Data Contracts & Schemas**
@@ -454,6 +472,7 @@ ytr/
 │       ├── exporter.py
 │       ├── extractor.py
 │       ├── models.py
+│       ├── output.py              # the one output-path resolver + writer
 │       ├── playlist.py
 │       ├── proc.py                # yt-dlp argv + retrying subprocess calls
 │       ├── query.py
@@ -467,16 +486,17 @@ ytr/
     ├── test_cli.py
     ├── test_exporter_and_query.py
     ├── test_extractor.py
+    ├── test_output.py             # destination resolution, basename invariant, templates
     ├── test_proc.py               # retry waits, argv, rate-limit detection
     └── test_state_and_breaker.py  # atomic writes, breaker scope, interrupts
 ```
 
-`cli.py` is currently **605 lines**, past the ~500-line point at which
+`cli.py` is currently **723 lines**, past the ~500-line point at which
 `~/practices/cli-standards.md` §2 says a single module converts to a `cli/` package
 with one submodule per command group registered via `app.add_typer()`.
 **Amended 2026-11-28:** the split is a *deliberately deferred deviation*, recorded in
 `TODO.md` §11. `cli.py` stays a single module for now. The cost of splitting is not the
-move itself — it is that the 82-test suite and every `tests/test_cli.py` patch target
+move itself — it is that the 112-test suite and every `tests/test_cli.py` patch target
 `ytr.cli.<name>`, so splitting means updating those targets and fixing the re-export
 surface. That belongs in its own change with the gates run per command group, not as a
 drive-by during a standards remediation. When it is done, `app.add_typer()` per group
@@ -862,15 +882,15 @@ ytr fetch --help
 ytr probe --json
 
 # Gate 3: Selection flag verification (No transcript/comments keys in output)
-ytr fetch dQw4w9WgXcQ --metadata
+ytr fetch dQw4w9WgXcQ --metadata --stdout
 
 # Gate 4: Plain text transcript output formatting
-ytr fetch dQw4w9WgXcQ --transcript --format text
+ytr fetch dQw4w9WgXcQ --transcript --format text --out-dir /tmp/ytr-smoke
 
-# Gate 5: Rebuild round-trip execution
-ytr fetch dQw4w9WgXcQ --all --out /tmp/test_ctx.json
-ytr export /tmp/test_ctx.json --out /tmp/test_trans.md
-ytr rebuild-context /tmp/test_trans.md --out /tmp/rebuilt_ctx.json
+# Gate 5: Rebuild round-trip execution (all three write into out_dir; --stdout prints)
+ytr fetch dQw4w9WgXcQ --all --out-dir /tmp/ytr-smoke
+ytr export /tmp/ytr-smoke/dQw4w9WgXcQ_context.json --out-dir /tmp/ytr-smoke
+ytr rebuild-context /tmp/ytr-smoke/dQw4w9WgXcQ_transcript.md --out-dir /tmp/ytr-smoke
 ```
 
 # **8\. CLI Framework & Entry Points**
@@ -949,7 +969,7 @@ console = Console()
 | User / structured output | `rich.console.Console` or plain stdout | stdout | JSON, JSONL, ID lists, tables, status |
 | Operational log | `logging.getLogger(__name__)` | stderr / file | Retries, batch progress, diagnostics |
 
-* Structured payloads (`--format json`, `jsonl`, `ids`) MUST be emitted to stdout without rich markup so they remain pipe-safe. Human-facing text and tables SHOULD use `rich`.
+* Structured payloads (`--format json`, `jsonl`, `ids`) MUST be emitted to stdout without rich markup so they remain pipe-safe. **Amended 2026-12-01:** this holds when a command is *emitting to stdout* — i.e. always for `playlist`, `query`, and `probe`, and for any command given `--stdout`. It is not a requirement that these commands emit by default: `fetch`, `export`, and `rebuild-context` write a file and emit nothing, which is why stdout stays clean rather than being kept clean by stripping markup out of it. The `Wrote:` confirmation MUST go to stderr, so a stdout redirect receives exactly the payload. Human-facing text and tables SHOULD use `rich`.
 * `ytr batch` progress MUST go through `logging` to stderr, not `print(..., file=sys.stderr)`.
 * Every module MUST declare `log = logging.getLogger(__name__)`.
 * `setup_logging(verbose, debug)` MUST be called from the root callback. `--verbose` and `--debug` MUST exist on the root callback.
@@ -1022,7 +1042,7 @@ token.json
 * `ytr` is stateless by design: context JSON, manifests, and retry files are written to user-specified paths.
 * Where a default is needed, it MUST come from `platformdirs.user_data_dir("ytr")`, never a hardcoded home path.
 * JSON state readers MUST tolerate missing/corrupt files and return an empty default rather than raising.
-* Manifest and retry writes SHOULD be atomic (write a temp file in the same directory, then `Path.replace`) so an interrupt cannot leave a truncated manifest.
+* Manifest and retry writes SHOULD be atomic (write a temp file in the same directory, then `Path.replace`) so an interrupt cannot leave a truncated manifest. **Amended 2026-12-01:** strengthened to *every* artifact write, all routed through `ytr.output.deliver_output`, so there is one write path to audit rather than one per command.
 * The batch manifest is the run-history source; if a `dashboard` is added (§15), it MUST read from it without re-parsing free-form logs.
 
 ## **Batch manifest schema**

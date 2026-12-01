@@ -100,19 +100,129 @@ def _sample_context() -> VideoContext:
 
 
 @patch("ytr.cli.fetch_video_context")
-def test_fetch_json_is_valid_stdout(mock_fetch, tmp_path: Path) -> None:
+def test_fetch_writes_context_json_by_default(mock_fetch, tmp_path: Path) -> None:
+    """The default destination is a templated file, not stdout (2026-12-01)."""
     mock_fetch.return_value = _sample_context()
-    result = runner.invoke(app, ["fetch", "dQw4w9WgXcQ", *NO_CONFIG])
+    out = tmp_path / "corpus"
+    result = runner.invoke(app, ["fetch", "dQw4w9WgXcQ", "--out-dir", str(out), *NO_CONFIG])
+    assert result.exit_code == 0, result.output
+    written = out / "dQw4w9WgXcQ_context.json"
+    assert written.is_file()
+    payload = json.loads(written.read_text(encoding="utf-8"))
+    assert payload["video_id"] == "dQw4w9WgXcQ"
+    assert "transcript" in payload
+    # stdout stays empty so a redirect stays clean; the confirmation is on stderr
+    assert result.stdout.strip() == ""
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_stdout_emits_valid_json(mock_fetch, tmp_path: Path) -> None:
+    mock_fetch.return_value = _sample_context()
+    result = runner.invoke(app, ["fetch", "dQw4w9WgXcQ", "--stdout", *NO_CONFIG])
     assert result.exit_code == 0
     payload = json.loads(result.stdout)
     assert payload["video_id"] == "dQw4w9WgXcQ"
     assert "transcript" in payload
+    assert list(tmp_path.iterdir()) == []
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_format_txt_uses_transcript_template(mock_fetch, tmp_path: Path) -> None:
+    """A rendered-text artifact follows filename_template, not the context template."""
+    mock_fetch.return_value = _sample_context()
+    out = tmp_path / "out"
+    result = runner.invoke(
+        app, ["fetch", "dQw4w9WgXcQ", "--format", "text", "--out-dir", str(out), *NO_CONFIG]
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "dQw4w9WgXcQ_transcript.txt").is_file()
+    assert not (out / "dQw4w9WgXcQ_context.json").exists()
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_honors_filename_and_context_template(mock_fetch, tmp_path: Path) -> None:
+    mock_fetch.return_value = _sample_context()
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text(
+        '[defaults]\ncontext_filename_template = "{video_id}_ctx.json"\n', encoding="utf-8"
+    )
+    out = tmp_path / "out"
+    result = runner.invoke(
+        app, ["fetch", "dQw4w9WgXcQ", "--out-dir", str(out), "--config", str(cfg)]
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "dQw4w9WgXcQ_ctx.json").is_file()
+
+    named = tmp_path / "named"
+    result = runner.invoke(
+        app,
+        ["fetch", "dQw4w9WgXcQ", "--out-dir", str(named), "--filename", "mine.json", *NO_CONFIG],
+    )
+    assert result.exit_code == 0, result.output
+    assert (named / "mine.json").is_file()
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_filename_rejects_a_path(mock_fetch, tmp_path: Path) -> None:
+    """--filename is a bare name, so a write cannot escape --out-dir (exit 2)."""
+    mock_fetch.return_value = _sample_context()
+    result = runner.invoke(
+        app,
+        [
+            "fetch",
+            "dQw4w9WgXcQ",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--filename",
+            "sub/escaped.json",
+            *NO_CONFIG,
+        ],
+    )
+    assert result.exit_code == 2
+    assert not (tmp_path / "out" / "sub").exists()
+    mock_fetch.assert_not_called()
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_out_dir_env_var_is_honored(mock_fetch, tmp_path: Path) -> None:
+    """YTR_OUT_DIR applies to fetch now; it used to be silently ignored."""
+    mock_fetch.return_value = _sample_context()
+    env_dir = tmp_path / "from-env"
+    result = runner.invoke(
+        app, ["fetch", "dQw4w9WgXcQ", *NO_CONFIG], env={"YTR_OUT_DIR": str(env_dir)}
+    )
+    assert result.exit_code == 0, result.output
+    assert (env_dir / "dQw4w9WgXcQ_context.json").is_file()
+
+
+@patch("ytr.cli.fetch_video_context")
+def test_fetch_bad_template_is_a_clean_error(mock_fetch, tmp_path: Path) -> None:
+    """An unsupported placeholder is a config error, never a traceback."""
+    mock_fetch.return_value = _sample_context()
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text('[defaults]\nfilename_template = "{title}.md"\n', encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            "fetch",
+            "dQw4w9WgXcQ",
+            "--format",
+            "text",
+            "--out-dir",
+            str(tmp_path / "o"),
+            "--config",
+            str(cfg),
+        ],
+    )
+    assert result.exit_code == int(ExitCode.GENERAL_ERROR)
+    assert "Traceback" not in result.output
+    assert "Error:" in result.output
 
 
 @patch("ytr.cli.fetch_video_context")
 def test_fetch_metadata_only_omits_other_keys(mock_fetch) -> None:
     mock_fetch.return_value = _sample_context()
-    result = runner.invoke(app, ["fetch", "dQw4w9WgXcQ", "--metadata", *NO_CONFIG])
+    result = runner.invoke(app, ["fetch", "dQw4w9WgXcQ", "--metadata", "--stdout", *NO_CONFIG])
     assert result.exit_code == 0
     assert mock_fetch.call_args.kwargs["elements"] == ["metadata"]
     payload = json.loads(result.stdout)
@@ -130,6 +240,47 @@ def test_playlist_ids_format(mock_entries) -> None:
     result = runner.invoke(app, ["playlist", "https://youtube.com/playlist?list=1", *NO_CONFIG])
     assert result.exit_code == 0
     assert result.stdout.split() == ["aaaaa", "bbbbb"]
+
+
+@patch("ytr.cli.fetch_playlist_entries")
+def test_playlist_out_dir_requires_filename(mock_entries, tmp_path: Path) -> None:
+    from ytr.models import PlaylistEntry
+
+    mock_entries.return_value = [PlaylistEntry(video_id="aaaaa", title="A", url="https://x/a")]
+    result = runner.invoke(
+        app,
+        [
+            "playlist",
+            "https://youtube.com/playlist?list=1",
+            "--out-dir",
+            str(tmp_path / "o"),
+            *NO_CONFIG,
+        ],
+    )
+    assert result.exit_code == 2
+    mock_entries.assert_not_called()
+
+
+@patch("ytr.cli.fetch_playlist_entries")
+def test_playlist_writes_when_given_dir_and_filename(mock_entries, tmp_path: Path) -> None:
+    from ytr.models import PlaylistEntry
+
+    mock_entries.return_value = [PlaylistEntry(video_id="aaaaa", title="A", url="https://x/a")]
+    out = tmp_path / "o"
+    result = runner.invoke(
+        app,
+        [
+            "playlist",
+            "https://youtube.com/playlist?list=1",
+            "--out-dir",
+            str(out),
+            "--filename",
+            "ids.txt",
+            *NO_CONFIG,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (out / "ids.txt").read_text(encoding="utf-8").split() == ["aaaaa"]
 
 
 @patch("ytr.cli.probe_connectivity")
@@ -183,17 +334,33 @@ def test_query_on_directory_with_sample_fixture() -> None:
 
 
 def test_export_and_rebuild_roundtrip(tmp_path: Path) -> None:
+    """export writes by default; rebuild-context writes by default."""
     ctx_file = tmp_path / "ctx.json"
     ctx_file.write_text(json.dumps(_sample_context().to_dict()), encoding="utf-8")
 
-    exported = runner.invoke(
-        app, ["export", str(ctx_file), "--out", str(tmp_path / "out.md"), *NO_CONFIG]
-    )
-    assert exported.exit_code == 0
+    out = tmp_path / "corpus"
+    exported = runner.invoke(app, ["export", str(ctx_file), "--out-dir", str(out), *NO_CONFIG])
+    assert exported.exit_code == 0, exported.output
+    written = out / "dQw4w9WgXcQ_transcript.md"
+    assert written.is_file()
+    assert "---" in written.read_text(encoding="utf-8")
 
-    rebuilt = runner.invoke(app, ["rebuild-context", str(tmp_path / "out.md"), *NO_CONFIG])
-    assert rebuilt.exit_code == 0
-    assert json.loads(rebuilt.stdout)["video_id"] == "dQw4w9WgXcQ"
+    rebuilt_dir = tmp_path / "rebuilt"
+    rebuilt = runner.invoke(
+        app, ["rebuild-context", str(written), "--out-dir", str(rebuilt_dir), *NO_CONFIG]
+    )
+    assert rebuilt.exit_code == 0, rebuilt.output
+    payload = json.loads((rebuilt_dir / "dQw4w9WgXcQ_context.json").read_text(encoding="utf-8"))
+    assert payload["video_id"] == "dQw4w9WgXcQ"
+
+
+def test_export_stdout_writes_nothing(tmp_path: Path) -> None:
+    ctx_file = tmp_path / "ctx.json"
+    ctx_file.write_text(json.dumps(_sample_context().to_dict()), encoding="utf-8")
+    result = runner.invoke(app, ["export", str(ctx_file), "--stdout", *NO_CONFIG])
+    assert result.exit_code == 0
+    assert result.stdout.startswith("---")
+    assert list(tmp_path.iterdir()) == [ctx_file]
 
 
 @patch("ytr.batch.fetch_video_context")
