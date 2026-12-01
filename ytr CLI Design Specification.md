@@ -16,7 +16,7 @@ The stack is fixed by `~/practices/cli-standards.md` §1 and MUST NOT drift:
 | Component | Package | Minimum |
 | :--- | :--- | :--- |
 | Language | Python | \>= 3.12 |
-| CLI framework | `typer[all]` | \>= 0.12 |
+| CLI framework | `typer` | \>= 0.12 |
 | Terminal output | `rich` | \>= 13 |
 | Config validation | `pydantic` | \>= 2 |
 | Platform paths | `platformdirs` | \>= 4 |
@@ -65,11 +65,11 @@ Exit codes `0`, `1`, `2`, and `130` are reserved by `~/practices/cli-standards.m
 | Exit Code | Constant Name | Description |
 | :---- | :---- | :---- |
 | `0` | `SUCCESS` | Operation completed successfully. |
-| `1` | `ERR_GENERAL` | Invalid arguments, syntax error, missing input file, or unsupported URL pattern. |
+| `1` | `GENERAL_ERROR` | Domain failure not covered by a more specific code: missing input file, unsupported URL pattern, or a batch with failed items. |
 | `2` | *(reserved)* | Usage / argument error. Emitted by Typer/Click; never set explicitly by ytr. |
-| `10` | `ERR_RATE_LIMITED` | Transient HTTP 429 encountered during execution. |
-| `11` | `ERR_IP_BLOCKED` | Persistent IP-level block detected across YouTube timedtext endpoints. |
-| `12` | `ERR_NO_CAPTIONS` | Video page parsed successfully, but no `captionTracks` exist (video lacks captions). |
+| `10` | `RATE_LIMITED` | Transient HTTP 429 encountered during execution. |
+| `11` | `IP_BLOCKED` | Persistent IP-level block detected across YouTube timedtext endpoints. |
+| `12` | `NO_CAPTIONS` | Video page parsed successfully, but no `captionTracks` exist (video lacks captions). |
 | `130` | *(interrupted)* | `KeyboardInterrupt` (Ctrl-C). Handled by Typer; locked by a regression test. |
 
 > **Migration note:** legacy archives used `2`/`3`/`4` for rate-limit, IP-block, and no-captions. Those collide with the reserved usage-error code and are renumbered to `10`/`11`/`12`. Downstream scripts MUST be updated in the same release.
@@ -149,6 +149,9 @@ Extracts video IDs and basic index metadata from playlists or channel URLs using
 ytr playlist "https://www.youtube.com/playlist?list=PL12345678" | ytr batch - --out-dir ./downloads
 ```
 
+(`--out-dir` above is an explicit example value; the actual default is the
+platform data directory — see `--out-dir` in the batch command reference.)
+
 ---
 
 ### **3\. `ytr batch <source>`**
@@ -158,14 +161,20 @@ Processes multiple videos from a file containing video IDs/URLs, a playlist URL,
 #### **Options**
 
 * Supports identical element selector flags: `--metadata`, `--transcript`, `--comments`, `--all`, `--max-comments`, `--lang`, `--methods`, `--raw`.  
-* `--out-dir PATH`: Directory path for generated transcript files \[default: `./transcripts`\].  
+* `--out-dir PATH`: Directory path for generated transcript files \[default: `platformdirs.user_data_dir("ytr")/transcripts` when unset in the config table\].  
+  **Amended 2026-11-28:** the original `./transcripts` default littered whatever cwd a
+  batch was launched from. See `TODO.md` §6 for the recorded decision.  
 * `--context-dir PATH`: Directory path for raw `VideoContext` JSON files.  
 * `--export-md / --no-export-md`: Automatically export Markdown transcript files \[default: `true` when transcripts fetched\].  
 * `--delay FLOAT`: Base pause between video requests in seconds \[default: `10.0`\].  
 * `--jitter FLOAT`: Random noise added/subtracted to base delay in seconds \[default: `3.0`\].  
 * `--fail-delay FLOAT`: Extended delay after an extraction error in seconds \[default: `15.0`\].  
 * `--method-delay FLOAT`: Inter-method backoff delay when cascading in seconds \[default: `5.0`\].  
-* `--max-consecutive-fails INT`: Circuit breaker threshold \[default: `5`\].  
+* `--max-consecutive-fails INT`: Circuit breaker threshold, counting consecutive **transient** failures \[default: `5`\].  
+  **Amended 2026-11-28:** `NoCaptionsError` is excluded by decision — a video with
+  no captions is terminal, so it fails the run and its exit code but never trips
+  the breaker and never enters the retry file. The manifest carries a `notes`
+  entry stating this rule. See `TODO.md` §8.  
 * `--skip-existing / --no-skip-existing`: Avoid re-processing items with existing outputs \[default: `true`\].  
 * `--fallback-metadata-only`: If an `IpBlocked` error occurs, automatically degrade remaining queue processing to metadata-only mode rather than aborting.  
 * `--retry-file PATH`: Path to write unhandled/failed video IDs for future retry passes.  
@@ -399,7 +408,7 @@ channel: Rick Astley
 title: 'Rick Astley - Never Gonna Give You Up (Official Music Video)'
 upload_date: '2009-10-25'
 duration_seconds: 213
-processed_date: '2026-11-27'
+processed_date: '2026-11-27T12:00:00+00:00'
 transcript_source: youtube-transcript-api
 youtube_tags:
   - Rick Astley
@@ -446,24 +455,39 @@ ytr/
 │       ├── extractor.py
 │       ├── models.py
 │       ├── playlist.py
-│       └── query.py
+│       ├── proc.py                # yt-dlp argv + retrying subprocess calls
+│       ├── query.py
+│       └── state.py               # atomic writes
 └── tests/
-    ├── conftest.py
+    ├── conftest.py                # fixtures + autouse no_network guard
     ├── fixtures/
+    │   └── sample_context.json
     ├── test_batch_and_config.py
     ├── test_cleaner.py
     ├── test_cli.py
     ├── test_exporter_and_query.py
-    └── test_extractor.py
+    ├── test_extractor.py
+    ├── test_proc.py               # retry waits, argv, rate-limit detection
+    └── test_state_and_breaker.py  # atomic writes, breaker scope, interrupts
 ```
 
-`cli.py` is currently ~440 lines. Per `~/practices/cli-standards.md` §2 it stays a single module until it exceeds ~500 lines; beyond that it converts to a `cli/` package with one submodule per command group registered via `app.add_typer()`.
+`cli.py` is currently **605 lines**, past the ~500-line point at which
+`~/practices/cli-standards.md` §2 says a single module converts to a `cli/` package
+with one submodule per command group registered via `app.add_typer()`.
+**Amended 2026-11-28:** the split is a *deliberately deferred deviation*, recorded in
+`TODO.md` §11. `cli.py` stays a single module for now. The cost of splitting is not the
+move itself — it is that the 82-test suite and every `tests/test_cli.py` patch target
+`ytr.cli.<name>`, so splitting means updating those targets and fixing the re-export
+surface. That belongs in its own change with the gates run per command group, not as a
+drive-by during a standards remediation. When it is done, `app.add_typer()` per group
+(`fetch`, `playlist`, `batch`, `query`, `export`, `probe`, `init`) is the prescribed
+shape; the alternative is to raise the threshold and record that instead.
 
 ## **Module Responsibilities**
 
 ### **`pyproject.toml`**
 
-Defines package metadata, core operational dependencies (`typer[all]>=0.12`, `rich>=13`, `pydantic>=2`, `platformdirs>=4`, `yt-dlp`, `youtube-transcript-api>=1.2`, `pyyaml`), development tooling (`pytest`, `ruff`, `pyright`), and the `ytr.main:main` entry point.
+Defines package metadata, core operational dependencies (`typer>=0.12`, `rich>=13`, `pydantic>=2`, `platformdirs>=4`, `yt-dlp`, `youtube-transcript-api>=1.2`, `pyyaml`), development tooling (`pytest`, `ruff`, `pyright`), and the `ytr.main:main` entry point.
 
 ```
 [build-system]
@@ -472,12 +496,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ytr"
-version = "1.0.0"
+version = "0.1.0"
 description = "Generic YouTube Research CLI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "typer[all]>=0.12.0",
+    "typer>=0.12.0",
     "rich>=13.0.0",
     "pydantic>=2.0",
     "platformdirs>=4.0",
@@ -604,25 +628,41 @@ class VideoContext:
     comments: list[CommentItem] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "video_id": self.video_id,
             "url": self.url,
             "generated_at": self.generated_at,
-            "fetched_elements": self.fetched_elements,
-            "warnings": self.warnings,
-            "metadata": self.metadata.to_dict() if self.metadata else None,
-            "transcript_source": self.transcript_source,
-            "transcript_cleaned": self.transcript_cleaned,
-            "transcript": [s.to_dict() for s in self.transcript] if self.transcript is not None else None,
-            "transcript_text": self.transcript_text,
-            "comments": [c.to_dict() for c in self.comments] if self.comments is not None else None,
+            "fetched_elements": list(self.fetched_elements),
+            "warnings": list(self.warnings),
         }
+        if "metadata" in self.fetched_elements or self.metadata is not None:
+            payload["metadata"] = self.metadata.to_dict() if self.metadata is not None else None
+        if "transcript" in self.fetched_elements or self.transcript is not None:
+            payload["transcript_source"] = self.transcript_source
+            payload["transcript_cleaned"] = self.transcript_cleaned
+            payload["transcript"] = (
+                [seg.to_dict() for seg in self.transcript] if self.transcript is not None else None
+            )
+            payload["transcript_text"] = self.transcript_text
+        if "comments" in self.fetched_elements or self.comments is not None:
+            payload["comments"] = (
+                [c.to_dict() for c in self.comments] if self.comments is not None else None
+            )
+        return payload
 ```
+
+`to_dict()` emits element keys **conditionally**, keyed off `fetched_elements` —
+not unconditionally as an earlier revision of this snippet showed. So
+`ytr fetch --metadata` produces exactly `schema_version`, `video_id`, `url`,
+`generated_at`, `fetched_elements`, `warnings`, `metadata` and no `transcript*`
+keys, which is what `tests/test_cli.py::test_fetch_metadata_only_omits_other_keys`
+asserts. Every `VideoMetadata` field is optional with a default; the snippet above
+declares none as required.
 
 ### **`src/ytr/config.py`**
 
-Provides layered configuration loading with Pydantic validation (standards §6). Hierarchy: CLI Flags \> Environment Variables (`YTR_*`) \> Config File \> System Defaults. Profiles defined under `[profiles.<name>]` in config.toml override `[defaults]` (e.g., custom backoff delays, fallback targets, tag lists).
+Provides layered configuration loading with Pydantic validation (standards §6). Hierarchy: CLI Flags \> Environment Variables (`YTR_*`) \> `--profile` section \> `[defaults]` \> Pydantic field defaults. Profiles defined under `[profiles.<name>]` in config.toml override `[defaults]` (e.g., custom backoff delays, fallback targets, tag lists).
 
 * Config format MUST be TOML parsed with stdlib `tomllib`.
 * The default path MUST come from `platformdirs.user_config_dir("ytr") / "config.toml"` — never a hardcoded `~/.config/...` string.
@@ -634,7 +674,8 @@ Provides layered configuration loading with Pydantic validation (standards §6).
 
 Implements independent extraction primitives:
 
-* `fetch_metadata(video_id)`: Calls `yt-dlp --dump-single-json --no-download --no-write-comments`.  
+* `fetch_metadata(video_id)`: Calls `yt-dlp --dump-single-json --skip-download`, adding `--get-comments` and `--extractor-args youtube:max_comments=...` only when comments are requested. Neither `--no-download` nor `--no-write-comments` appears anywhere in `src/`.  
+  **Amended 2026-11-28:** the flag list above is now taken verbatim from `extractor.py` — the spec previously described flags the code does not pass.  
 * `fetch_transcript(video_id, languages, methods)`: Implements a 3-tier cascade (`api` \-\> `ytdlp` \-\> `page`). Handles namedtuple snippet structures from `youtube-transcript-api` \>= 1.2. Short-circuits cascading if `IpBlocked` exception is raised.  
 * `fetch_comments(video_id, max_comments)`: Calls `yt-dlp --dump-single-json --get-comments --extractor-args "youtube:max_comments=N,all,0,0"`.  
 * `fetch_metadata_and_comments(video_id, max_comments)`: Executes a single combined `yt-dlp` subprocess call to fetch both metadata and comments simultaneously.
@@ -733,7 +774,7 @@ Handles output rendering. Formats frontmatter metadata using yaml.safe\_dump(...
 When calling `youtube-transcript-api`, if the library raises an `IpBlocked` exception:
 
 * `ytr` **must not** attempt Method 2 (`yt-dlp` subtitles) or Method 3 (direct timedtext XML parsing) for that video. All YouTube timedtext endpoints share common IP-based rate limits; secondary attempts waste time and escalate ban durations.  
-* Control flow immediately halts timedtext extraction and surfaces exit code `11` (`ERR_IP_BLOCKED`).  
+* Control flow immediately halts timedtext extraction and surfaces exit code `11` (`ExitCode.IP_BLOCKED`).  
 * In `ytr batch` execution, if `--fallback-metadata-only` is active, the batch loop logs a warning, sets `transcript=null`, extracts metadata via `yt-dlp`, saves the partial `VideoContext`, and continues processing remaining items in metadata-only mode.
 
 ## **2\. `captionTracks` Disambiguation Logic**
@@ -742,8 +783,8 @@ When transcript fetching fails without explicitly raising `IpBlocked`:
 
 1. `ytr` fetches the raw HTML page payload using standard HTTP request headers.  
 2. The page contents are inspected for the string `"captionTracks"`.  
-3. **If `"captionTracks"` is present:** The failure is categorized as a transient network glitch or IP rate-limit issue. Exit code `10` (`ERR_RATE_LIMITED`) is returned.  
-4. **If `"captionTracks"` is missing:** The video lacks available subtitles/captions (common for short-form clips or uncaptioned uploads). Exit code `12` (`ERR_NO_CAPTIONS`) is returned.
+3. **If `"captionTracks"` is present:** The failure is categorized as a transient network glitch or IP rate-limit issue. Exit code `10` (`ExitCode.RATE_LIMITED`) is returned.  
+4. **If `"captionTracks"` is missing:** The video lacks available subtitles/captions (common for short-form clips or uncaptioned uploads). Exit code `12` (`ExitCode.NO_CAPTIONS`) is returned.
 
 ## **3\. Comments Fetch Safety**
 
@@ -757,7 +798,7 @@ Comments retrieval is a major trigger for HTTP 429 rate-limiting on YouTube.
 
 All interactions with external binaries (`yt-dlp`) strictly follow these operational constraints:
 
-* Subprocesses enforce explicit execution timeouts (default: 30s per operation).  
+* Subprocesses enforce explicit execution timeouts (default: `60`s per operation).  
   **Amended 2026-11-28:** the implemented default is `60`s, with playlist listing
   using `max(timeout, 120)`. The original 30s proved too tight for real
   connections; see `TODO.md` §4 for the recorded decision.  
@@ -922,11 +963,29 @@ console = Console()
 * Commands MUST catch expected errors and print a friendly message (`console.print("[red]Error: ...[/red]")` or `typer.echo(..., err=True)`) before raising `typer.Exit(code=...)`. Raw tracebacks MUST NOT reach the user outside `--debug`.
 * `ytr batch` MUST preserve per-item isolation: one failed video MUST NOT abort the run (already implemented).
 * `KeyboardInterrupt` MUST exit `130` with no traceback. Typer handles this automatically; a CliRunner regression test MUST lock it (§7).
-* Batch state MUST survive an interrupt: context JSON and manifest are written per item, not once at the end.
+* Batch state MUST survive an interrupt: context JSON is written per item, as each video succeeds, so an interrupt preserves completed work. The manifest is written once at the end (it summarizes the whole run) — plus once early only on the pre-flight IP-block abort.
 
 ## **Transient retries**
 
 Subprocess calls to `yt-dlp` SHOULD retry transient failures (connection reset, 5xx, timeouts) with waits sized to the failure (e.g. `(30, 90)` seconds), not sub-second backoff. HTTP 429 MUST map to `RateLimitError` / exit `10`, never a blind retry loop.
+
+## **TLS verification**
+
+* `yt-dlp` MUST be invoked **with** certificate verification. `proc.ytdlp_argv()`
+  returns `["yt-dlp"]` and adds nothing that weakens transport security.
+* `--no-check-certificates` MUST NOT be hardcoded. It was, in every invocation,
+  which disabled verification project-wide with nothing in the source marking it
+  as a downgrade — an invisible security default rather than a decision.
+* `ytdlp_insecure = true` (or `YTR_YTDLP_INSECURE=1`) is the explicit opt-out, for
+  machines whose CA bundle cannot verify YouTube — typically behind a
+  TLS-inspecting corporate proxy. Prefer fixing the CA store. This is the only
+  setting in the config surface that weakens security, which is why it is
+  documented in four places: the config table, the env-var reference, `ytr init`
+  output, and the README.
+* `**Amended 2026-11-28:** the flag ordering is now taken from `src/ytr/proc.py` —
+  `ytdlp_argv(insecure=…)` puts `--no-check-certificates` first so it applies to
+  every subcommand yt-dlp runs. Verified by `tests/test_proc.py`, which asserts
+  `ytdlp_argv()` == `["yt-dlp"]`.
 
 * Failure messages MUST include captured `stderr`/`stdout` and MUST NOT assert an unobserved cause. A guessed hint may accompany the evidence but never replace it.
 
@@ -965,6 +1024,31 @@ token.json
 * JSON state readers MUST tolerate missing/corrupt files and return an empty default rather than raising.
 * Manifest and retry writes SHOULD be atomic (write a temp file in the same directory, then `Path.replace`) so an interrupt cannot leave a truncated manifest.
 * The batch manifest is the run-history source; if a `dashboard` is added (§15), it MUST read from it without re-parsing free-form logs.
+
+## **Batch manifest schema**
+
+The manifest (`--manifest PATH`) is the machine-readable run summary. Every key is
+always present, so a consumer never has to branch on absence:
+
+| Key | Type | Meaning |
+| :--- | :--- | :--- |
+| `started_at` / `finished_at` | ISO-8601 UTC | Run boundaries. |
+| `total` | int | Videos in the batch. |
+| `succeeded` | int | Produced a context JSON. |
+| `failed` | int | Produced nothing — transient, IP-blocked, **or** no-captions. |
+| `skipped` | int | Already existed and `--skip-existing` was on. |
+| `degraded_metadata_only` | int | Succeeded metadata-only after an IP-block fallback. |
+| `ip_blocked_aborted` | bool | **Stopped early** — the queue never finished. |
+| `breaker_tripped` | bool | Stopped early on consecutive transient failures. |
+| `exit_code` | int | Process exit code, same value a shell sees. |
+| `remaining_ids` | list | Retryable IDs; feeds a follow-up `ytr batch`. |
+| `items` | list | Per-video `{video_id, status, error}`, in order. |
+| `notes` | list | The breaker-scope rule (see §3). |
+
+Exit-code precedence when several conditions hold: `ip_blocked_aborted` → `11`,
+else any `failed` → `1`, else `0`. A scheduler MUST read `ip_blocked_aborted`
+*before* `failed` to distinguish "stopped early" from "ran to completion and had
+failures" — both report a non-zero `exit_code`.
 
 # **14\. Build, Distribution & CI**
 

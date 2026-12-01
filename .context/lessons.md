@@ -106,8 +106,9 @@ with `--max-consecutive-fails 1`. The batch had three failure sites — a generi
 `Exception`, a `NoCaptionsError`, and an inner metadata-fallback `except` — but
 only the generic one incremented the breaker's counter and checked the threshold.
 The other two incremented the visible `failed` tally, which is why nothing looked
-wrong. All 78 offline tests passed: `test_breaker_trips_on_non_ip_failures` mocked
-`RuntimeError`, the one path that worked.
+wrong. All 78 offline tests then passed: `test_breaker_trips_on_non_ip_failures`
+mocked `RuntimeError`, the one path that worked. (The suite is now 82 — the four
+tests added in `TODO.md` §8 lock this rule.)
 **Insight:** Several parallel failure counters in one loop drift apart silently,
 because each is incremented at a different site and nothing cross-checks them.
 A test suite cannot catch it unless one test exercises each failure *kind* — a

@@ -7,10 +7,11 @@
 an IP-block circuit breaker, transcript query, and safe-YAML Markdown export.
 
 - **Language:** Python 3.12+, `from __future__ import annotations` everywhere
-- **CLI:** Typer (`typer[all]`), output via `rich`
+- **CLI:** Typer (`typer`, *not* the non-existent `typer[all]` extra), output via `rich`
 - **Config:** TOML + Pydantic v2, paths via `platformdirs`
 - **External tool:** `yt-dlp` on `PATH` (through `src/ytr/proc.py`)
-- **Layout:** src-layout, single `cli.py`, ~1000 lines
+- **Layout:** src-layout, single `cli.py` (605 lines — past the ~500-line point
+  where the spec says it should become a `cli/` package; see TODO.md §11)
 
 ## Install & run
 
@@ -107,8 +108,15 @@ modules raise.
 
 ## Testing conventions
 
-- All tests run offline; network calls are patched with `unittest.mock.patch`
-  targeting the *importing* module's namespace (e.g. `ytr.cli.fetch_video_context`).
+- All tests run offline, enforced by an **autouse `no_network` fixture** in
+  `tests/conftest.py` that patches `ytr.batch.probe_connectivity` and
+  `ytr.cli.probe_connectivity`. It exists because patching only the headline call
+  is not enough: `run_batch` makes its own pre-flight and canary probe calls, so a
+  test that patches just `fetch_video_context` still reaches YouTube and passes or
+  fails depending on whether YouTube happens to be rate-limiting your IP that day.
+  Test-level patches still take precedence over the fixture.
+- Per-test network isolation still uses `unittest.mock.patch` targeting the
+  *importing* module's namespace (e.g. `ytr.cli.fetch_video_context`).
 - Retry tests monkeypatch `ytr.proc.subprocess.run` and `ytr.proc.time.sleep`
   together and assert on the slept delays — otherwise a backoff test really
   sleeps for 30+90 seconds.
@@ -131,13 +139,24 @@ modules raise.
 | `src/ytr/cleaner.py` | VTT/XML parsing, dedup and overlap cleaning |
 | `src/ytr/proc.py` | yt-dlp argv + retrying subprocess calls |
 | `src/ytr/state.py` | Atomic writes |
+| `src/ytr/main.py` | Guarded `main()` — the console-script entry point |
+| `src/ytr/__main__.py` | `python -m ytr` |
+| `tests/conftest.py` | Shared fixtures + the autouse `no_network` guard |
+| `tests/test_cli.py` | CliRunner smoke tests, help/version, exit codes |
+| `tests/test_proc.py` | Retry waits, argv, rate-limit detection |
+| `tests/test_state_and_breaker.py` | Atomic writes, breaker scope, interrupt safety |
+| `tests/fixtures/sample_context.json` | Representative context for export tests |
+| `.github/workflows/ci.yml` | pytest → ruff → pyright → wheel → install |
+| `.context/lessons.md` | Project lessons |
 | `docs/config-guide.md` | Full config reference |
 | `TODO.md` | Standards remediation tracker |
 
 ## Known gaps
 
-- Timeout default is `60` per operation; the design spec says `30`. Kept at 60
-  deliberately — playlist listing uses `max(timeout, 120)`.
+- Timeout default is `60` per operation, with playlist listing using
+  `max(timeout, 120)`. Settled 2026-11-28: the spec's original 30s proved too
+  tight for real connections and was amended in place, so this is no longer an
+  open disagreement.
 - No `dashboard` command (deferred; would read the batch manifest).
 - No scheduler integration (deferred; ytr is a pipeline component).
 - Circuit breaker counts transient failures only. There is no flag to make

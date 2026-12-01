@@ -31,8 +31,9 @@ Platform defaults:
 | Windows | `%APPDATA%\ytr\config.toml` |
 
 If `--config` names a file that does not exist, `ytr` logs a warning and falls
-back to defaults rather than failing. This keeps `ytr init --config NEW.toml`
-usable as a dry run.
+back to defaults rather than failing. Note the exception: `init` never *reads* a
+config — it only writes one — so `ytr init --config NEW.toml` creates NEW.toml
+rather than previewing it.
 
 ---
 
@@ -68,6 +69,13 @@ method removes that fallback entirely — `methods = ["api"]` never invokes
 | `context_dir` | string | unset (same as `out_dir`) | Directory for context JSON payloads. |
 | `filename_template` | string | `{video_id}_transcript.md` | Filename pattern; `{video_id}` is substituted. |
 | `tags` | list or CSV string | `[]` | Frontmatter tags added to exported Markdown. |
+| `data_dir` | string | `platformdirs.user_data_dir("ytr")` | Root for `ytr`'s own data. `out_dir` is resolved relative to this when `out_dir` is unset. |
+| `log_dir` | string | `platformdirs.user_log_dir("ytr")` | Root for `ytr`'s own logs. Created by `ytr init`. |
+
+`data_dir` and `log_dir` are filled in by `model_post_init` when unset, so they
+always hold an absolute path after loading. You rarely set them directly — they
+exist so that every default location in the app comes from one place rather than
+being spelled out in each command.
 
 `out_dir` resolves to the platform data directory when unset, so transcripts
 never land in the current working directory by accident:
@@ -224,5 +232,5 @@ ytr init --config ./dev.toml  # writes to a specific path
 
 `init` refuses to overwrite an existing file (exits `0` with a notice), creates
 the config, data, and log directories, and prints the full environment variable
-reference. `/context/lessons.md` should record any config change you make while
-debugging — see `AGENTS.md`.
+reference. `.context/lessons.md` (note the leading dot) should record any config
+change you make while debugging — see `AGENTS.md`.

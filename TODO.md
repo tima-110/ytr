@@ -69,8 +69,9 @@ code against `~/practices/cli-standards.md`.
 - [x] Surface invalid TOML / invalid values as one-line `Error:` (no traceback)
 - [x] Add `ytr init` command (commented default config + data/log dirs, refuse overwrite)
 - **Accept:** config loads from platformdirs by default; `ytr init` creates it; malformed TOML prints a clean error. ✅
-- Note: `init` also warns (does not fail) when `--config` names a missing file, so
-  `ytr init --config NEW.toml` works as a dry run.
+- Note: the "missing config file" warning belongs to `load_config`, so it applies
+  to every command *except* `init` — `init` never reads the config, it only writes
+  one, so `ytr init --config NEW.toml` creates NEW.toml rather than previewing it.
 
 ### [x] 1.5 `--config` on every command (§5/§6)
 - [x] Add `--config PATH` to the root callback or each command
@@ -199,7 +200,7 @@ code against `~/practices/cli-standards.md`.
 
 All run on 2026-11-28.
 
-- [x] `pytest` (clean venv via `pip install -e ".[dev]"`, no editable path hack) — **78 passed**
+- [x] `pytest` (clean venv via `pip install -e ".[dev]"`, no editable path hack) — **82 passed**
 - [x] `ruff check src tests` — clean
 - [x] `ruff format --check src tests` — clean
 - [x] `pyright src tests` — **0 errors**
@@ -296,6 +297,76 @@ is covered by four new offline tests instead.
 
 ---
 
+## 10. Documentation sweep for the 2026-11-28 session
+
+Drift found and fixed in `ytr CLI Design Specification.md` (the design spec had
+not been re-read against the code since the remediation began):
+
+- [x] `typer[all]` → `typer` in the stack table (line 19), the dependency prose
+      (line 466), and the `pyproject.toml` snippet (line 480). The spec must not
+      contradict the `pyproject.toml` it quotes.
+- [x] `version = "1.0.0"` → `"0.1.0"` (line 475) — the spec's snippet disagreed
+      with the real `pyproject.toml` and with what `ytr --version` prints.
+- [x] `--out-dir` default `./transcripts` → the `platformdirs.user_data_dir`
+      resolution, with an amendment note pointing at §6.
+- [x] `--max-consecutive-fails` now documented as counting consecutive
+      *transient* failures, with the no-captions exclusion and the §8 pointer.
+- [x] Timeout guideline's leading "(default: 30s per operation)" corrected to
+      60s so the sentence no longer contradicts its own amendment note.
+- [x] Exit-code table verified already correct (`0/1/2/10/11/12/130` + the legacy
+  migration note) — no change needed.
+
+Verified accurate as-is: §3's subcommand/exit-code tables, the batch algorithm's
+exit-11 short-circuit rule, the atomic-write requirements (§16), and the
+deviation table (§18) — the retained custom exception hierarchy and the
+JSON-instead-of-SQLite decision both still hold.
+
+### Second pass — the six items the audit found after the first sweep
+
+An audit of every project document against the code (`TODO.md` §10 was written
+while it ran, so it covers only the first five) found six more, all now fixed:
+
+- [x] **Manifest schema documented nowhere.** `BatchSummary.to_dict()` emits 13
+      keys; README named only `failed`, `breaker_tripped`, `notes`, and the spec
+      promised a "complete JSON manifest" without showing a key. README now has the
+      full table and the spec has it under §13. `ip_blocked_aborted` was the
+      important omission — it is the field that distinguishes "stopped early" from
+      "ran to completion and had failures".
+- [x] **Batch exit-code precedence absent from the spec.** `ip_blocked_aborted` →
+      `11`, else any `failed` → `1`, else `0`; recorded in the README table and in
+      spec §13, with the instruction to read `ip_blocked_aborted` before `failed`.
+- [x] **Two file inventories omitted files that exist.** `CLAUDE.md`'s "Where
+      things live" table grew from 13 to 22 rows (main.py, __main__.py, conftest,
+      the three new test modules, fixtures, CI, lessons); the spec's `src/` tree
+      gained `proc.py` and `state.py` and its `tests/` tree gained `test_proc.py`,
+      `test_state_and_breaker.py`, and the fixtures file.
+- [x] **`CLAUDE.md`'s testing conventions omitted the `no_network` fixture** — the
+      doc that explains the isolation bug did not mention the fix that prevents it.
+      Now states why patching only the headline call is insufficient.
+- [x] **The spec never mentioned TLS or `ytdlp_insecure` at all.** The one
+      security-relevant change in the remediation was absent from the design doc.
+      New §11 "TLS verification": `yt-dlp` MUST be invoked with verification,
+      `--no-check-certificates` MUST NOT be hardcoded, `ytdlp_insecure` is the
+      explicit opt-out, and the rationale (a hardcoded opt-out is invisible debt).
+- [x] **The spec's `models.py` snippet showed `to_dict()` emitting every key
+      unconditionally.** The code branches on `fetched_elements`, so
+      `fetch --metadata` produces no `transcript*` keys at all — which is what
+      `tests/test_cli.py` asserts. Snippet replaced with the real conditional
+      version.
+
+A third, unrelated defect surfaced during this pass: **`TODO.md` ended with a
+stray `</content></invoke>`**, left by a tool bug earlier in the session that had
+been stripped from the other files but missed here. Removed; no other file in the
+repo carries it.
+
+Remaining doc items are in §7 — chiefly that `~/practices/cli-standards.md`
+itself still carries `typer[all]`, which is the user's own practices file and was
+left for them to amend. The smaller §7 items still open are also listed there:
+`pipx install .`, Python 3.12 (**now done** — see §5), and `probe` env-var
+reporting.
+
+---
+
 ## 7. Follow-ups worth doing next
 
 - [x] **Global lessons mirrored** — all 7 entries in `.context/lessons.md` were
@@ -314,18 +385,43 @@ is covered by four new offline tests instead.
   `except KeyboardInterrupt as e: raise Exit(130) from e` where `Exit` is typer's
   own, not `click.exceptions.Exit` (Click is vendored at `typer/_click/` since
   0.27). One-line edit; the 130 test already locks the behavior.
-- [ ] **`git` hygiene:** the repo has never committed the working tree. Run
-  `git add` the new files (`src/`, `tests/`, `docs/`, `.github/`, `AGENTS.md`,
-  `CLAUDE.md`, `README.md`, `pyproject.toml`, `.gitignore`, `.context/`,
-  `TODO.md`) and make an initial commit; `dist/` and `.venv/` are already ignored.
+- [x] **`git` hygiene:** done — `39afc7f` on branch
+  `chore/cli-standards-remediation` committed all 33 files (3097 insertions,
+  717 deletions). `dist/`, `.venv/`, and caches are gitignored; nothing unwanted
+  was staged. Still unpushed, and still on the branch rather than `main`.
 - [ ] **`pipx install .`** — the remaining unchecked item in §5; the equivalent
   wheel-into-clean-venv check was done instead.
-- [ ] **Verify under Python 3.12.** Every gate and the live checks ran on the dev
-  venv, which is Python **3.14.3** — it satisfies `requires-python >=3.12`, but CI
-  pins 3.12, so the 3.12 path is untested locally. Worth one `.venv312` run of the
-  four gates.
+- [x] **Verify under Python 3.12.** Done on a clean `python3.12 -m venv` with a
+  fresh `pip install -e ".[dev]"` (Python **3.12.13**): 82 passed, ruff check and
+  format clean, pyright 0 errors — all four gates green, matching 3.14. The dev
+  venv is 3.14.3, so before this the CI-pinned version had never actually been
+  run. Also verified the packaging path CI exercises: wheel builds on 3.12,
+  installs into a second fresh venv, and `ytr --version`, `--help`,
+  `python -m ytr`, exit 2 (usage), and exit 2 (bad `--format`) all behave.
 - [ ] **`probe` env-var reporting:** the standards want a `doctor`/`status`
   command that checks and reports missing vars. `probe` reports reachability but
   does not enumerate `YTR_*` settings; `init` prints them instead.
-</content>
-</invoke>
+
+---
+
+## 11. `cli.py` has passed the size the spec set for splitting it — DEFERRED
+
+`src/ytr/cli.py` is **605 lines**, past the ~500-line point at which
+`~/practices/cli-standards.md` §2 and the spec's own rule say a single module
+converts to a `cli/` package with one submodule per command group registered via
+`app.add_typer()`.
+
+**Decision (2026-11-28, user):** leave `cli.py` whole for now; the user would
+rather get to testing. The spec is amended in place to record the deferral rather
+than left contradicting the code, and the deviation is filed here so it does not
+read as an oversight. It is a size observation, not a defect — nothing is broken.
+
+When it is eventually done, the two options are:
+
+- [ ] **Split:** `cli/` package, `app.add_typer()` per group (`fetch`, `playlist`,
+      `batch`, `query`, `export`, `probe`, `init`). The cost is not the move — it
+      is that the suite and every `tests/test_cli.py` patch target
+      `ytr.cli.<name>`, so those targets need updating and a decision about the
+      flat re-export surface. Run all four gates per moved group.
+- [ ] **Or raise the threshold:** amend the spec's ~500-line rule and record the
+      deviation, if a 600-line module reads better than seven small ones here.

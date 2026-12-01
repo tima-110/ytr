@@ -113,10 +113,13 @@ read from the process environment (CLI flags still win):
 | `YTR_LANG` | Transcript language priority (comma-separated) |
 | `YTR_METHODS` | Transcript cascade, e.g. `api,ytdlp` |
 | `YTR_MAX_COMMENTS` | Maximum comments to retrieve |
-| `YTR_DELAY` / `YTR_JITTER` | Batch pacing and randomization |
+| `YTR_DELAY` / `YTR_JITTER` / `YTR_FAIL_DELAY` / `YTR_METHOD_DELAY` | Batch pacing and randomization |
+| `YTR_MAX_CONSECUTIVE_FAILS` | Circuit breaker threshold (consecutive transient failures) |
 | `YTR_YTDLP_TIMEOUT` | `yt-dlp` subprocess timeout in seconds |
 | `YTR_YTDLP_EXTRA_ARGS` | Extra flags passed to every `yt-dlp` call |
+| `YTR_YTDLP_INSECURE` | `1` disables TLS verification (see below) |
 | `YTR_CANARY_VIDEO_ID` | Video used for the pre-flight probe |
+| `YTR_TAGS` / `YTR_FILENAME_TEMPLATE` | Markdown export tag list and filename pattern |
 
 The complete list is printed by `ytr init`. If TLS verification against YouTube
 must be disabled on this machine (a TLS-inspecting proxy, for instance), set
@@ -145,3 +148,24 @@ Two manifest facts a scheduler needs to read correctly:
 
 In short: exit code and `failed` tell you the run is not clean; `breaker_tripped`
 tells you it is unsafe to keep going.
+
+**Manifest schema** (`--manifest run.json`):
+
+| Key | Type | Meaning |
+| :--- | :--- | :--- |
+| `started_at` / `finished_at` | ISO-8601 UTC | Run boundaries. |
+| `total` | int | Videos in the batch. |
+| `succeeded` | int | Produced a context JSON. |
+| `failed` | int | Produced nothing — transient, IP-blocked, **or** no-captions. |
+| `skipped` | int | Already existed and `--skip-existing` was on. |
+| `degraded_metadata_only` | int | Succeeded metadata-only after an IP-block fallback. |
+| `ip_blocked_aborted` | bool | **Stopped early** — the run never finished its queue. |
+| `breaker_tripped` | bool | Stopped early on consecutive transient failures. |
+| `exit_code` | int | The process exit code, same value a shell sees. |
+| `remaining_ids` | list | Retryable IDs. Feeds `ytr batch remaining.txt`. |
+| `items` | list | Per-video `{video_id, status, error}`, in order. |
+| `notes` | list | The breaker-scope rule stated above. |
+
+`exit_code` precedence when several conditions hold: `ip_blocked_aborted` → `11`,
+else any `failed` → `1`, else `0`. So read `ip_blocked_aborted` **before**
+`failed` to tell "stopped early" from "ran to completion and had failures".
