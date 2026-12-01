@@ -62,9 +62,12 @@ max_comments = 20
 # Directory for context JSON payloads (defaults to out_dir)
 # context_dir = "./contexts"
 tags = []
+# Artifact naming. Rendered Markdown/text follows filename_template; context
+# JSON payloads follow context_filename_template. A .md name becomes .txt when
+# the text format is requested, so one template covers both. Only {video_id}
+# is substituted. Use --stdout to print instead of writing either one.
 filename_template = "{video_id}_transcript.md"
-# Name pattern for VideoContext JSON payloads (used by fetch and rebuild-context)
-# context_filename_template = "{video_id}_context.json"
+context_filename_template = "{video_id}_context.json"
 delay = 10.0
 jitter = 3.0
 fail_delay = 15.0
