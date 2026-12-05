@@ -67,7 +67,7 @@ Exit codes `0`, `1`, `2`, and `130` are reserved by `~/practices/cli-standards.m
 | `0` | `SUCCESS` | Operation completed successfully. |
 | `1` | `GENERAL_ERROR` | Domain failure not covered by a more specific code: missing input file, unsupported URL pattern, or a batch with failed items. |
 | `2` | *(reserved)* | Usage / argument error. Emitted by Typer/Click; never set explicitly by ytr. |
-| `10` | `RATE_LIMITED` | Transient HTTP 429 encountered during execution. |
+| `10` | `RATE_LIMITED` | Transient HTTP 429 encountered during execution. In `batch` it stops the run and queues every remaining ID; it is not a per-item retry. |
 | `11` | `IP_BLOCKED` | Persistent IP-level block detected across YouTube timedtext endpoints. |
 | `12` | `NO_CAPTIONS` | Video page parsed successfully, but no `captionTracks` exist (video lacks captions). |
 | `130` | *(interrupted)* | `KeyboardInterrupt` (Ctrl-C). Handled by Typer; locked by a regression test. |
@@ -188,6 +188,12 @@ Processes multiple videos from a file containing video IDs/URLs, a playlist URL,
   no captions is terminal, so it fails the run and its exit code but never trips
   the breaker and never enters the retry file. The manifest carries a `notes`
   entry stating this rule. See `TODO.md` §8.  
+  **Amended 2026-12-05:** `RateLimitError` is excluded from the same counter, for
+  the mirror-image reason. A 429 is unambiguous — it does not need a canary probe
+  to interpret — so it stops the batch outright and surfaces exit `10`, leaving
+  `breaker_tripped` and `ip_blocked_aborted` both `false`. Every item from the
+  429 onward (including it) enters `remaining_ids` and the retry file. See
+  `TODO.md` §13.  
 * `--skip-existing / --no-skip-existing`: Avoid re-processing items with existing outputs \[default: `true`\].  
 * `--fallback-metadata-only`: If an `IpBlocked` error occurs, automatically degrade remaining queue processing to metadata-only mode rather than aborting.  
 * `--retry-file PATH`: Path to write unhandled/failed video IDs for future retry passes.  
@@ -1058,17 +1064,28 @@ always present, so a consumer never has to branch on absence:
 | `failed` | int | Produced nothing — transient, IP-blocked, **or** no-captions. |
 | `skipped` | int | Already existed and `--skip-existing` was on. |
 | `degraded_metadata_only` | int | Succeeded metadata-only after an IP-block fallback. |
+| `rate_limited` | int | Stopped early on HTTP 429 — a distinct class, **not** counted in `failed`. |
 | `ip_blocked_aborted` | bool | **Stopped early** — the queue never finished. |
 | `breaker_tripped` | bool | Stopped early on consecutive transient failures. |
 | `exit_code` | int | Process exit code, same value a shell sees. |
 | `remaining_ids` | list | Retryable IDs; feeds a follow-up `ytr batch`. |
 | `items` | list | Per-video `{video_id, status, error}`, in order. |
-| `notes` | list | The breaker-scope rule (see §3). |
+| `notes` | list | The breaker-scope and rate-limit rules (see §3). |
 
 Exit-code precedence when several conditions hold: `ip_blocked_aborted` → `11`,
-else any `failed` → `1`, else `0`. A scheduler MUST read `ip_blocked_aborted`
-*before* `failed` to distinguish "stopped early" from "ran to completion and had
-failures" — both report a non-zero `exit_code`.
+else any `rate_limited` → `10`, else any `failed` → `1`, else `0`. A scheduler
+MUST read `ip_blocked_aborted` *before* `failed` to distinguish "stopped early"
+from "ran to completion and had failures" — both report a non-zero `exit_code`.
+It MUST likewise read `rate_limited` *before* `failed`: a 429 tells the caller to
+suspend everything, which a generic failure count hides, and the 429 itself is
+deliberately absent from that count. `succeeded` + `failed` + `skipped` +
+`degraded_metadata_only` + `rate_limited` equals `total` **except** on the
+pre-flight-abort path, where every count is 0 and `total` still reports the
+queue size.
+
+Per-item `status` values: `ok`, `skipped`, `metadata_only`, `no_captions`,
+`rate_limited`, `ip_blocked`, `failed`. The first two are terminal-success,
+`no_captions` is terminal-skip, and the rest are retryable.
 
 # **14\. Build, Distribution & CI**
 

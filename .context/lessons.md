@@ -189,3 +189,37 @@ that owns the concept, plus a test per rule rather than per caller.
 places; before adding a new command that writes a file.
 **Global?** Yes — language-independent, and the cost is paid by every future
 change that has to reason about which of the N variants it is relying on.
+
+### 2026-12-05: A "Transient" Category Can Swallow the Signal the Caller Needs
+**Context:** `ytr batch` classified a `RateLimitError` by falling through to the
+generic `except Exception`, so a 429 became an ordinary `failed` item and the run
+exited 1. The task was to make exit 10 legible so the companion `ytr-sync` tool
+can suspend all polling for an hour instead of retrying one video.
+**Insight:** A catch-all `except Exception` at the end of a per-item loop is a
+classification decision, even when it looks like a default. Three sibling
+exception types sharing one base class (`YtrError`) met a handler ordered only
+as "specific ones, then everything else" — so the third one silently became the
+second one's meaning. The fix is an explicit `except` arm *before* the catch-all,
+plus a manifest key of its own so the count cannot be inferred only by scanning
+`items`. A 429 and a network dropout both mean "retry later" to the failed
+request, but only the 429 means "stop hitting this host at all", and the caller
+can only see that if the code says so.
+**Apply when:** Adding an exception arm to a loop that classifies failures for an
+external consumer; any time a `status` string or exit code is the only channel a
+caller has.
+**Global?** Yes — the ordering of `except` clauses is contract design, not style.
+
+### 2026-12-05: The Pre-Flight Probe Only Runs When a Transcript Is Requested
+**Context:** A test asserted the canary probe ran exactly once during a
+rate-limited batch and failed with `assert 0 == 1`. Nothing was wrong with the
+code — the test asked for `elements=["metadata"]`.
+**Insight:** `run_batch` guards its pre-flight probe with
+`if "transcript" in active_elements and video_ids:`, so a metadata-only batch
+never probes and a probe-count assertion passes or fails depending on which
+elements the test happened to ask for. The test was green for the wrong reason
+in reverse: it *looked* like a code bug and was a test bug. Guard conditions like
+this one are invisible from the call site — you have to read the guard.
+**Apply when:** Asserting that a side-effecting probe, subprocess, or cache call
+did or did not run; when a test's failure message points at a count of zero.
+**Global?** Yes — any conditional side effect will make an unconditional
+assertion about it lie.

@@ -16,7 +16,7 @@ re-open a settled decision.
 - Python 3.12+, Typer CLI, `rich` output, Pydantic v2 config, `platformdirs` paths
 - src-layout; `src/ytr/cli.py` holds the app, `src/ytr/main.py` is the entry wrapper
 - `yt-dlp` on `PATH` does all media work (`src/ytr/proc.py` wraps it with retries)
-- Tests: 112, fully offline, `tmp_path` everywhere (an autouse `no_network` fixture
+- Tests: 119, fully offline, `tmp_path` everywhere (an autouse `no_network` fixture
   in `tests/conftest.py` patches the probe so no test reaches YouTube)
 - Gates: `ruff check`, `ruff format --check`, `pyright`, `pytest`
 

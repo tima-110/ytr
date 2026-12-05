@@ -17,7 +17,7 @@ an IP-block circuit breaker, transcript query, and safe-YAML Markdown export.
 
 ```bash
 pip install -e ".[dev]"   # editable dev install
-pytest                    # 112 tests, all offline
+pytest                    # 119 tests, all offline
 ```
 
 Entry points: `ytr.main:main` (console script) and `python -m ytr`. Both import
@@ -92,6 +92,17 @@ all-no-captions run reports `failed: 3, breaker_tripped: false`. The manifest
 carries a `notes` entry stating this rule rather than leaving the reader to
 infer it. A canary probe runs after any trip to label the cause: `IP_BLOCKED`
 upgrades the exit code to `11`.
+
+**HTTP 429 is a third class, not a transient failure.** A `RateLimitError` inside
+a batch stops the run and exits `10`; `breaker_tripped` and `ip_blocked_aborted`
+both stay `false`, because the response is unambiguous and a canary probe has
+nothing to disambiguate. It is excluded from the breaker counter for the
+mirror-image reason `NoCaptionsError` is, and is counted in its own manifest key
+(`rate_limited`) rather than in `failed`. The 429'd item and every item after it
+enter `remaining_ids` and the retry file. Added 2026-12-05; before then a 429 was
+caught by the generic handler and surfaced as an ordinary `failed` item at exit
+`1`, so a caller had no way to tell "back everything off" from "retry this one".
+The manifest carries a second `notes` entry stating this rule too.
 
 **Stdin belongs to the CLI layer.** `batch.resolve_batch_inputs` accepts lines
 rather than reading `sys.stdin`, so the domain layer has no stdin side effects

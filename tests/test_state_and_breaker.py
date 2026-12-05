@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from ytr.batch import resolve_batch_inputs, run_batch
-from ytr.models import ExitCode, IpBlockedError, NoCaptionsError, ProbeResult
+from ytr.models import ExitCode, IpBlockedError, NoCaptionsError, ProbeResult, RateLimitError
 from ytr.state import atomic_write_text
 
 # --- atomic writes ---------------------------------------------------------
@@ -94,6 +94,19 @@ def _ok_probe() -> ProbeResult:
         target_video_id=None,
         has_caption_tracks=None,
         detail="reachable",
+        checked_at="2026-11-28T00:00:00+00:00",
+    )
+
+
+def _blocked_probe() -> ProbeResult:
+    return ProbeResult(
+        status="IP_BLOCKED",
+        exit_code=int(ExitCode.IP_BLOCKED),
+        canary_video_id="dQw4w9WgXcQ",
+        canary_ok=False,
+        target_video_id=None,
+        has_caption_tracks=None,
+        detail="blocked",
         checked_at="2026-11-28T00:00:00+00:00",
     )
 
@@ -340,3 +353,164 @@ def test_manifest_records_breaker_scope(tmp_path: Path) -> None:
     assert summary.failed == 1
     assert any("transient" in note for note in payload["notes"])
     assert any("no_captions" in note for note in payload["notes"])
+
+
+# --- HTTP 429 is its own class of failure, not a generic one ----------------
+
+
+@patch("ytr.batch.fetch_video_context", side_effect=RateLimitError("429 slow down"))
+def test_rate_limit_exits_10_not_general_error(_fetch, tmp_path: Path) -> None:
+    """A 429 must be legible as "back off" rather than "retry this item"."""
+    summary = run_batch(
+        ["dQw4w9WgXcQ"],
+        elements=["metadata"],
+        out_dir=tmp_path / "out",
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    assert summary.rate_limited == 1
+    assert summary.exit_code == int(ExitCode.RATE_LIMITED)
+    assert not summary.ip_blocked_aborted
+
+
+def test_rate_limit_stops_the_batch_and_queues_the_rest(tmp_path: Path) -> None:
+    """The rate-limited item and every item after it must land in remaining_ids,
+    and nothing after it may be attempted -- a 429 is not a per-item retry."""
+    attempted: list[str] = []
+
+    def _record(video_id: str, **_kwargs: object) -> object:
+        attempted.append(video_id)
+        raise RateLimitError("429 slow down")
+
+    retry = tmp_path / "retry.txt"
+    manifest = tmp_path / "manifest.json"
+    with (
+        patch("ytr.batch.probe_connectivity", return_value=_ok_probe()),
+        patch("ytr.batch.fetch_video_context", side_effect=_record),
+    ):
+        summary = run_batch(
+            ["dQw4w9WgXcQ", "9bZkp7q19f0", "ccccccccccc"],
+            elements=["metadata"],
+            out_dir=tmp_path / "out",
+            retry_file=retry,
+            manifest_path=manifest,
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    assert attempted == ["dQw4w9WgXcQ"]
+    assert summary.remaining_ids == ["dQw4w9WgXcQ", "9bZkp7q19f0", "ccccccccccc"]
+    assert summary.items[0]["status"] == "rate_limited"
+    assert summary.failed == 0
+    assert retry.read_text(encoding="utf-8").splitlines() == summary.remaining_ids
+
+
+def test_rate_limit_does_not_trip_the_breaker(tmp_path: Path) -> None:
+    """No canary probe either: the 429 is already unambiguous, so the breaker --
+    which exists to disambiguate an *ambiguous* failure -- has nothing to add.
+    A single 429 against a threshold of 1 must leave breaker_tripped false.
+    Transcript must be among the elements, or the pre-flight probe never runs
+    and this test would pass for the wrong reason."""
+    probe_calls = 0
+
+    def _counting_probe(**_kwargs: object) -> ProbeResult:
+        nonlocal probe_calls
+        probe_calls += 1
+        return _ok_probe()
+
+    with (
+        patch("ytr.batch.probe_connectivity", side_effect=_counting_probe),
+        patch("ytr.batch.fetch_video_context", side_effect=RateLimitError("429 slow down")),
+    ):
+        summary = run_batch(
+            ["dQw4w9WgXcQ", "9bZkp7q19f0"],
+            elements=["metadata", "transcript"],
+            out_dir=tmp_path / "out",
+            max_consecutive_fails=1,
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    assert summary.rate_limited == 1
+    assert not summary.breaker_tripped
+    assert not summary.ip_blocked_aborted
+    # One pre-flight probe, and no canary probe after a 429.
+    assert probe_calls == 1
+
+
+def test_rate_limit_outranks_generic_failure_in_exit_code(tmp_path: Path) -> None:
+    """A batch holding both a 429 and a transient failure exits 10: the 429 is
+    the signal the caller must act on, and a generic failure count hides it."""
+
+    def _mixed(video_id: str, **_kwargs: object) -> object:
+        if video_id == "dQw4w9WgXcQ":
+            raise RuntimeError("boom")
+        raise RateLimitError("429 slow down")
+
+    with (
+        patch("ytr.batch.probe_connectivity", return_value=_ok_probe()),
+        patch("ytr.batch.fetch_video_context", side_effect=_mixed),
+    ):
+        summary = run_batch(
+            ["dQw4w9WgXcQ", "9bZkp7q19f0"],
+            elements=["metadata"],
+            out_dir=tmp_path / "out",
+            max_consecutive_fails=5,
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    assert summary.failed == 1
+    assert summary.rate_limited == 1
+    assert summary.exit_code == int(ExitCode.RATE_LIMITED)
+
+
+def test_manifest_records_rate_limit_scope(tmp_path: Path) -> None:
+    """The manifest must state the rule rather than leave the reader to infer it."""
+    with (
+        patch("ytr.batch.probe_connectivity", return_value=_ok_probe()),
+        patch("ytr.batch.fetch_video_context", side_effect=RateLimitError("429 slow down")),
+    ):
+        run_batch(
+            ["dQw4w9WgXcQ"],
+            elements=["metadata"],
+            out_dir=tmp_path / "out",
+            manifest_path=tmp_path / "manifest.json",
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    payload = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert payload["rate_limited"] == 1
+    assert payload["exit_code"] == int(ExitCode.RATE_LIMITED)
+    assert any("429" in note for note in payload["notes"])
+    assert any("not an IP block" in note for note in payload["notes"])
+
+
+def test_rate_limited_is_distinct_from_ip_block(tmp_path: Path) -> None:
+    """The two sibling exit codes must stay distinguishable at the dataclass
+    level: an IpBlockedError still aborts as 11, a RateLimitError does not."""
+    with (
+        patch("ytr.batch.probe_connectivity", return_value=_blocked_probe()),
+        patch("ytr.batch.fetch_video_context", side_effect=IpBlockedError("blocked")),
+    ):
+        blocked = run_batch(
+            ["dQw4w9WgXcQ"],
+            elements=["metadata"],
+            out_dir=tmp_path / "out",
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    with (
+        patch("ytr.batch.probe_connectivity", return_value=_ok_probe()),
+        patch("ytr.batch.fetch_video_context", side_effect=RateLimitError("429 slow down")),
+    ):
+        limited = run_batch(
+            ["dQw4w9WgXcQ"],
+            elements=["metadata"],
+            out_dir=tmp_path / "out",
+            sleep_fn=lambda _: None,
+            log_fn=lambda _: None,
+        )
+    assert blocked.exit_code == int(ExitCode.IP_BLOCKED)
+    assert blocked.ip_blocked_aborted
+    assert blocked.rate_limited == 0
+    assert limited.exit_code == int(ExitCode.RATE_LIMITED)
+    assert not limited.ip_blocked_aborted
+    assert limited.rate_limited == 1

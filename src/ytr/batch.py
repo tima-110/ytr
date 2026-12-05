@@ -18,7 +18,7 @@ from .extractor import (
     fetch_video_context,
     probe_connectivity,
 )
-from .models import ExitCode, IpBlockedError, NoCaptionsError, YtrError
+from .models import ExitCode, IpBlockedError, NoCaptionsError, RateLimitError, YtrError
 from .output import (
     DEFAULT_CONTEXT_TEMPLATE,
     DEFAULT_TRANSCRIPT_TEMPLATE,
@@ -29,14 +29,22 @@ from .state import atomic_write_text
 
 log = logging.getLogger(__name__)
 
-# Documented in the manifest so a reader never has to infer why an all-failing
-# run can report ``breaker_tripped: false``. A no-captions video is terminal --
-# it has no captions to retry -- so it counts toward ``failed`` and the exit
-# code, but never toward the breaker.
+# Both notes below ship in every manifest so a reader never has to infer the
+# rules from the counts. BREAKER_SCOPE_NOTE explains why an all-failing run can
+# report ``breaker_tripped: false`` -- a no-captions video is terminal, it has no
+# captions to retry, so it counts toward ``failed`` and the exit code but never
+# toward the breaker. RATE_LIMIT_NOTE explains why a 429 is neither of those.
 BREAKER_SCOPE_NOTE = (
     "breaker_tripped counts consecutive transient failures only; "
     "no_captions items are terminal -- they fail the run and its exit code "
     "but never trip the breaker and never enter remaining_ids."
+)
+
+RATE_LIMIT_NOTE = (
+    "A 429 stops the batch and surfaces as exit 10 so the caller can pace "
+    "itself; it is not retried per-item and is not an IP block, so "
+    "ip_blocked_aborted stays false until a canary probe confirms one. "
+    "The rate_limited item and every item after it land in remaining_ids."
 )
 
 
@@ -51,6 +59,7 @@ class BatchSummary:
     failed: int
     skipped: int
     degraded_metadata_only: int
+    rate_limited: int
     ip_blocked_aborted: bool
     breaker_tripped: bool
     exit_code: int
@@ -66,12 +75,13 @@ class BatchSummary:
             "failed": self.failed,
             "skipped": self.skipped,
             "degraded_metadata_only": self.degraded_metadata_only,
+            "rate_limited": self.rate_limited,
             "ip_blocked_aborted": self.ip_blocked_aborted,
             "breaker_tripped": self.breaker_tripped,
             "exit_code": self.exit_code,
             "remaining_ids": list(self.remaining_ids),
             "items": list(self.items),
-            "notes": [BREAKER_SCOPE_NOTE],
+            "notes": [BREAKER_SCOPE_NOTE, RATE_LIMIT_NOTE],
         }
 
 
@@ -195,6 +205,7 @@ def run_batch(
                     failed=0,
                     skipped=0,
                     degraded_metadata_only=0,
+                    rate_limited=0,
                     ip_blocked_aborted=True,
                     breaker_tripped=False,
                     exit_code=int(ExitCode.IP_BLOCKED),
@@ -207,6 +218,7 @@ def run_batch(
     failed = 0
     skipped = 0
     degraded = 0
+    rate_limited = 0
     consecutive_transient = 0
     remaining: list[str] = []
 
@@ -326,6 +338,19 @@ def run_batch(
             failed += 1
             item_logs.append({"video_id": vid, "status": "no_captions", "error": str(exc)})
             emit(f"NO_CAPTIONS {vid}: {exc}")
+        except RateLimitError as exc:
+            # A 429 means "back off", not "retry this item". Stop the batch and
+            # surface exit 10 so the caller paces itself, matching `fetch`. It
+            # deliberately does NOT trip the breaker or run a canary probe: the
+            # response is unambiguous, and ip_blocked_aborted must stay false
+            # because an IP block has not been observed. Both this item and
+            # everything after it enter remaining_ids. See RATE_LIMIT_NOTE.
+            rate_limited += 1
+            remaining.append(vid)
+            item_logs.append({"video_id": vid, "status": "rate_limited", "error": str(exc)})
+            emit(f"RATE_LIMITED {vid}: {exc}")
+            remaining.extend(video_ids[idx + 1 :])
+            break
         except Exception as exc:
             failed += 1
             consecutive_transient += 1
@@ -345,6 +370,10 @@ def run_batch(
 
     if ip_blocked_aborted:
         exit_code = int(ExitCode.IP_BLOCKED)
+    elif rate_limited > 0:
+        # Ranked above `failed`: a 429 tells the caller to stop everything,
+        # which a generic failure count does not.
+        exit_code = int(ExitCode.RATE_LIMITED)
     elif failed > 0:
         exit_code = int(ExitCode.GENERAL_ERROR)
     else:
@@ -357,6 +386,7 @@ def run_batch(
         failed=failed,
         skipped=skipped,
         degraded_metadata_only=degraded,
+        rate_limited=rate_limited,
         ip_blocked_aborted=ip_blocked_aborted,
         breaker_tripped=breaker_tripped,
         exit_code=exit_code,

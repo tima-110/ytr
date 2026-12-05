@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ytr.cli import app
-from ytr.models import ExitCode, ProbeResult, VideoContext, VideoMetadata
+from ytr.models import ExitCode, ProbeResult, RateLimitError, VideoContext, VideoMetadata
 
 runner = CliRunner()
 
@@ -478,4 +478,28 @@ def test_missing_input_file_is_clean_error(tmp_path: Path) -> None:
 def test_domain_errors_do_not_leak_tracebacks(argv: list[str]) -> None:
     result = runner.invoke(app, [*argv, *NO_CONFIG])
     assert result.exit_code == int(ExitCode.GENERAL_ERROR)
+    assert "Traceback" not in result.output
+
+
+@patch("ytr.batch.fetch_video_context", side_effect=RateLimitError("HTTP 429"))
+def test_batch_rate_limit_exits_10(_fetch, tmp_path: Path) -> None:
+    """Exit 10 must reach the process exit code, not stop at the domain layer.
+
+    A caller that paces itself (ytr-sync's global suspension) keys off this code,
+    so if `run_batch` classified it but the CLI swallowed it, the contract would
+    hold in unit tests and fail in production.
+    """
+    ids = tmp_path / "ids.txt"
+    ids.write_text("dQw4w9WgXcQ\n", encoding="utf-8")
+    result = runner.invoke(
+        app,
+        [
+            "batch",
+            str(ids),
+            "--out-dir",
+            str(tmp_path / "out"),
+            *NO_CONFIG,
+        ],
+    )
+    assert result.exit_code == int(ExitCode.RATE_LIMITED)
     assert "Traceback" not in result.output
