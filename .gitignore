@@ -32,9 +32,10 @@ oauth/
 credentials.json
 token.json
 
-# Proposal source material from Google Drive: the .docx set, the reference
-# engine, and the install scripts are NOT ours to version, and
-# playlists.example.toml there holds unlisted playlist URLs the roadmap itself
-# calls a bearer secret. The plan we derived from them IS ours.
-proposals/*
-!proposals/PLAN.md
+# Proposal source material (from Google Drive): the .docx set, the reference
+# engine, the install scripts, and the derived plan. Kept out of version control
+# because it is not ours to version and because playlists.example.toml there
+# holds unlisted playlist URLs the roadmap itself calls a bearer secret. The
+# plan's durable content lives in the sibling repo's docs, CLAUDE.md, and
+# .context/lessons.md instead.
+proposals/
