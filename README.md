@@ -4,6 +4,12 @@ A domain-agnostic, composable CLI for YouTube metadata, transcript, and comment
 extraction, playlist discovery, rate-aware batching with IP-block circuit
 breaking, transcript querying, and safe YAML-frontmatter export.
 
+**Monitoring a playlist continuously?** `ytr` is stateless by design — it has no
+queue, no schedule, and no memory. Its companion
+[`ytr-sync`](../ytr-sync/docs/getting-started.md) owns those, shells out to this
+CLI, and turns a playlist into Obsidian notes on a timer. That guide walks the two
+tools working together.
+
 ## Prerequisites
 
 - Python 3.12+
