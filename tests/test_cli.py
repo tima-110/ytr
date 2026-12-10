@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
+from ytr import __version__
 from ytr.cli import app
 from ytr.models import ExitCode, ProbeResult, RateLimitError, VideoContext, VideoMetadata
 
@@ -34,9 +35,14 @@ def test_help_lists_every_command() -> None:
 
 
 def test_version_prints_bare_version() -> None:
+    """`--version` prints the bare metadata version — no `ytr ` prefix.
+
+    Asserted against `ytr.__version__` (installed metadata) rather than a
+    literal, so a `pyproject.toml` bump cannot silently fail this test.
+    """
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
-    assert result.stdout.strip() == "0.1.0"
+    assert result.stdout.strip() == __version__
 
 
 def test_root_has_no_command_shows_help() -> None:
